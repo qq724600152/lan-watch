@@ -1,0 +1,7 @@
+* text=auto
+/01-fnos-packaging/**/cmd/* text eol=lf
+/01-fnos-packaging/**/config/* text eol=lf
+/01-fnos-packaging/**/wizard/* text eol=lf
+/01-fnos-packaging/**/manifest text eol=lf
+/01-fnos-packaging/**/health.json text eol=lf
+*.py text eol=lf
