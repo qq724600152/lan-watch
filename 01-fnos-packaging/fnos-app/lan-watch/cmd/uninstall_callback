@@ -1,0 +1,43 @@
+#!/bin/bash
+# 卸载后：按 wizard/uninstall 的选择保留或删除持久数据；默认 keep，避免误删
+set -u
+PKG_VAR="${TRIM_PKGVAR:-}"
+PKG_ETC="${TRIM_PKGETC:-}"
+ACTION="${wizard_data_action:-keep}"
+
+case "$PKG_VAR" in
+    ""|"/"|"/vol"|"/volume1"|"/volume2")
+        echo "[lan-watch] TRIM_PKGVAR 无效($PKG_VAR)，拒绝执行数据清理" >&2
+        exit 1
+        ;;
+esac
+
+# 先停止服务，确保 SQLite WAL 正常收尾
+CMD_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ -x "$CMD_DIR/main" ]; then
+    "$CMD_DIR/main" stop >/dev/null 2>&1 || true
+fi
+
+case "$ACTION" in
+    delete)
+        # 仅删除明确属于 LAN Watch 的持久项，不碰 TRIM_PKGVAR 目录本身
+        for p in "$PKG_VAR/data" "$PKG_VAR/lan-watch.log" "$PKG_VAR/lan-watch.pid"; do
+            [ -z "$p" ] && continue
+            if [ -e "$p" ] || [ -L "$p" ]; then
+                rm -rf -- "$p" || echo "[lan-watch] 清理失败: $p" >&2
+            fi
+        done
+        if [ -n "$PKG_ETC" ] && [ -f "$PKG_ETC/config.toml" ]; then
+            rm -f -- "$PKG_ETC/config.toml" || echo "[lan-watch] 清理配置失败" >&2
+        fi
+        echo "[lan-watch] 已删除数据库、配置与日志: $PKG_VAR"
+        ;;
+    keep|*)
+        rm -f "${PKG_VAR}/lan-watch.pid" 2>/dev/null || true
+        if [ "$ACTION" != "keep" ]; then
+            echo "[lan-watch] 未知 wizard_data_action=$ACTION，按保留数据处理" >&2
+        fi
+        echo "[lan-watch] 已保留数据与配置: $PKG_VAR/data, ${PKG_ETC}/config.toml"
+        ;;
+esac
+exit 0

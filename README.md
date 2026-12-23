@@ -1,0 +1,148 @@
+# LAN Watch
+
+基于 Rust 的局域网 IP 在线状态统计工具。自动发现网段、并发探测设备在线状态，并把在线分布、累计在线时长、状态变化趋势通过内置 Web 图表展示。单进程持续运行，数据落地 SQLite。
+
+## 功能
+
+- **手动配置扫描网段**：首次使用需自行在 `config.toml` 或 Web「参数设置」填写 CIDR；`subnets` 为空时不自动扫描或铺开本机网卡的所有 IP，参数抽屉会列出本机网卡网段仅作填写参考。
+- **并发在线探测**：ICMP Echo（非特权 socket）+ TCP 端口连接探测并行执行；ARP 缓存补全 MAC；首次上线异步反查主机名。
+- **抗抖动状态机**：连续 N 轮探测失败才判定离线，避免偶发丢包造成统计抖动；进程重启时自动结算遗留在线会话，不把停机时间计入在线时长。
+- **累计在线时长与可用率**：按会话累加，记录上线次数、平均延迟、探测次数。
+- **按域分组**：`subnets` 中每个 CIDR 视为一个域，看板顶部可切换「全部域 / 某个网段」，切换后 KPI、三张图、事件流和设备清单都只显示该域，不与其他网段混在一起。
+- **可视化**：在线/离线环形图、累计在线时长 TOP10 柱状图、在线数趋势折线图、实时状态变更流、设备清单与单 IP 在线时间线。全部图表由内嵌 ECharts 渲染，无需外网。
+- **IP 网格总览**：参考 Advanced IP Scanner / Angry IP Scanner / NetTools Pro 的网格视图，网段内每个 IP 一个小格子全部铺开。每格由三条独立竖条组成，互不覆盖：① 状态（绿=在线、红=离线、灰=未发现），② 探测方式（青绿=ICMP、蓝=TCP、暗=非在线），③ 近期标记（橙=刚离线 30 分钟内按离线判定起算、白=48 小时内 MAC/设备变化、暗=无）。双通道同时成功时固定优先 ICMP，避免绿/蓝每轮反转。支持 16/24/32 列或自适应、显示 IP 末位、高亮在线/离线/已发现；悬浮显示主机名、MAC、延迟、累计在线、可用率、上线次数与近期标记，点击打开历史时间线。
+- **坐席占用图 · IP 点阵四象图**：每个 IP 一个点，横轴为所选时段在线率（已知时间桶中在线的比例），上排为当前在线、下排为当前离线，以 80% 为界分成四象：右上长期在线、左上偶发在线、右下异常掉线、左下长期离线。支持近 30 分钟 / 1 小时 / 6 小时 / 24 小时 / 7 天范围与 5 分钟 ~ 1 小时粒度；一键快捷筛选全部 / 当前在线 / 当前离线 / 长期在线 / 异常掉线 / 偶发在线 / 长期离线；汇总在线/离线数量、完全在线与长期在线 IP、上下线变化、末桶状态。悬浮查看在线率、MAC/主机名、累计在线与最近状态，点击圆点打开该 IP 历史时间线。
+- **IP 使用区间 / MAC 历史**：每个 IP 的一段连续在线记为一条使用区间，记录 MAC、开始/结束时间与最近探测时间。长期在线只更新 `last_seen` 不重复写行，离线或 MAC 变化时闭合旧段并开新段；详情弹窗可查看该 IP 的全部使用区间。
+- **运行时调参**：Web 界面「参数设置」直接修改网段、排除 IP、超时、扫描间隔、并发、端口、离线阈值、历史保留天数等，即时生效并原地写回 `config.toml`（保留原有注释和示例）。修改「历史保留天数」会**立即触发一次清理**，无需等下一轮。
+- **长稳运行与自维护**：默认只保留最近 90 天数据；启动即清理一次，之后每 60 轮扫描清理过期事件、过期使用区间和长期失联设备，并截断 WAL 回收空间。页脚实时显示事件数、使用段数、库大小、保留天数与上次清理结果。WebSocket 断线自动重连 + 轮询兜底。
+- **写入与配置校验**：配置启动时校验 CIDR / 排除 IP 合法性，Web 修改先校验再写回；配置落盘采用临时文件 + 原子替换（失败回退直写），且只写校验后的实际生效值，保留注释。探测延迟写入前做有限值/范围校验，状态变更在单个事务内提交。
+
+## 构建与运行
+
+```powershell
+cargo build --release
+.\target\release\lan-watch.exe --config config.toml
+```
+
+打开 `http://localhost:8787`。首次启动若配置文件不存在会自动生成一份默认配置；默认不会自动扫描网卡网段，请先在「参数设置」或 `config.toml` 中填写要监控的 CIDR。
+
+**默认只允许本机访问**：`listen` 默认 `127.0.0.1`，Web 看板和管理接口不会暴露到局域网。仅当确实需要其他机器查看时，才显式开放（改配置或加命令行参数，二选一）：
+
+```powershell
+# 方式一：修改 config.toml 的 listen = "0.0.0.0" 后重启
+# 方式二：命令行临时覆盖
+.\target\release\lan-watch.exe --listen 0.0.0.0
+```
+
+Web 接口目前**没有登录鉴权**，对外监听意味着同网段任何人都可读取设备信息、调用 `PUT /api/config` 改扫描参数、调用 `/api/scan` 触发扫描。请只在可信网络内开放，并用防火墙限制来源 IP；只要 `listen` 是 `0.0.0.0` 或 `::`，启动日志会打印醒目安全提醒。
+
+命令行参数：
+
+```text
+-c, --config <FILE>     配置文件路径（默认 config.toml）
+-p, --port <PORT>       覆盖 Web 监听端口
+    --listen <ADDR>     覆盖 Web 监听地址（默认 127.0.0.1；0.0.0.0 开放局域网）
+-d, --data-dir <DIR>    覆盖数据目录
+    --no-icmp           仅用 TCP/ARP 探测
+    --no-tcp            仅用 ICMP/ARP 探测
+```
+
+> `rusqlite` 使用 bundled SQLite，GNU 工具链下需要 MinGW-w64 的 `gcc`/`ar`。若不在 PATH 中，可临时设置：
+> ```powershell
+> $bin = "C:\Users\lin\scoop\apps\mingw\16.1.0-rt_v14-rev1\bin"
+> $env:PATH = "$bin;$env:PATH"
+> $env:CC = "$bin\gcc.exe"; $env:AR = "$bin\ar.exe"
+> cargo build --release
+> ```
+> MSVC 工具链下需要 Visual Studio C++ Build Tools。
+
+## 飞牛 NAS（fnOS）FPK 安装包
+
+成品：`01-fnos-packaging/fpk/lan-watch-0.1.0-x86_64.fpk`（由官方 `fnpack 1.0.4` 打包，原生运行非 Docker）。
+
+**安装与入口**
+
+- 飞牛应用中心 →「手动安装」选择 `.fpk`，或在 NAS 上执行 `appcenter-cli install-fpk lan-watch-0.1.0-x86_64.fpk`。
+- 桌面入口「LAN Watch 局域网在线监控」仅管理员可见（`allUsers = false`），以 `type=url` + 端口 `8787` 打开 `http://<NAS的IP>:8787`；图标为 64×64 / 256×256 PNG，入口图标随 NAS 的 HTTP/HTTPS 自适应。
+- 服务默认监听 `0.0.0.0:8787` 以便从 NAS 局域网访问；Web 接口无登录鉴权，请仅在可信局域网使用，必要时用 NAS 防火墙限制来源 IP。如需本机独占，把配置目录的 `config.toml` 中 `listen` 改为 `127.0.0.1` 后重启。
+- 首次打开请在右上角「参数设置」填写要监控的 CIDR 网段，默认不扫描 NAS 网卡上的全部 IP。
+- 卸载向导提供「保留数据（默认）」与「删除数据」；删除仅清理本应用的数据目录、配置与日志，默认保留以便重装或升级排障。
+
+**数据与程序分离**
+
+| 环境变量 | 安装后内容 | 升级行为 |
+| --- | --- | --- |
+| `TRIM_APPDEST` | `lan-watch-x86_64`（前端资源编译进二进制）+ `config.toml` 默认模板 | 整体替换为新版程序 |
+| `TRIM_PKGETC` | `config.toml`（安装时从模板生成并改写 `listen` / `port` / `data_dir`；Web「参数设置」原地写回并保留注释） | 保留 |
+| `TRIM_PKGVAR` | `data/lan-watch.db`、`lan-watch.log`、`lan-watch.pid` | 保留 |
+| `TRIM_PKGTMP` | 临时目录 | 由系统管理 |
+
+`cmd/main` 显式传入 `--config "$TRIM_PKGETC/config.toml" --data-dir "$TRIM_PKGVAR/data" --port "$TRIM_SERVICE_PORT"`，运行期间不向 `TRIM_APPDEST` 写入任何数据；`start` 幂等并做 HTTP 就绪探测，`stop` 先 TERM 再 KILL 以让 SQLite WAL 正常收尾，`status` 运行返回 0 / 未运行返回 3，并用 `/proc/<pid>/cmdline` 防止陈旧 PID 误判。`config/privilege` 采用 `run-as = root`，与本机其它原生 FPK 一致，确保 Linux 下 ICMP socket 与 `arp -a` MAC 补全可用（若系统允许非特权 ICMP datagram socket，后续可改为专用包用户）。`config/resource` 为 `{}`，不申请额外共享目录。
+
+**重新构建 FPK**
+
+```powershell
+# 1. 交叉编译 Linux x86_64 发布版（cargo-zigbuild）
+cargo zigbuild --release --target x86_64-unknown-linux-gnu
+# 2. 用官方 fnpack 打包，自动校验 Cargo.toml 与 manifest 版本一致
+python .\01-fnos-packaging\build_fpk.py
+```
+
+打包源在 `01-fnos-packaging/fnos-app/lan-watch/`（`manifest` / `health.json` / `cmd` / `config` / `wizard` / `app` / `ICON.PNG` / `ICON_256.PNG`）；`fnpack 1.0.4` 会生成 `checksum` 并打包除 `health.json` 外的全部规范项，`health.json` 预留给新版 `fnpack` 的健康检查。
+
+## 配置说明
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `listen` | `127.0.0.1` | 仅本机访问；显式设 `0.0.0.0` / `::` 才对局域网开放（需重启） |
+| `port` | `8787` | Web 端口（需重启） |
+| `data_dir` | `data` | 数据库目录（需重启） |
+| `subnets` | `[]` | 待扫描 CIDR，首次需手动填写；留空不扫描 |
+| `exclude_ips` | `[]` | 排除 IP |
+| `scan_interval_secs` | `10` | 扫描间隔（秒） |
+| `tcp_timeout_ms` | `350` | 单端口 TCP 连接超时 |
+| `icmp_timeout_ms` | `700` | 单次 ICMP 回显超时 |
+| `concurrency` | `128` | 并发探测 IP 数 |
+| `ports` | `80,443,445,22,8080,3389` | TCP 探测端口 |
+| `offline_threshold` | `2` | 连续失败多少轮判定离线 |
+| `enable_icmp` / `enable_tcp` / `enable_arp` | `true` | 探测方式开关 |
+| `history_retention_days` | `90` | 历史保留天数；Web 修改后立即清理 |
+| `trend_hours` | `24` | 趋势图展示时长 |
+| `arp_refresh_every` | `3` | ARP 刷新周期（轮） |
+
+扫描目标上限为 65,536 个 IP，避免误配 `/8` 之类超大网段拖垮进程。各参数在启动时还会做范围钳制。`config.toml` 本身带有逐项注释和多网段、排除 IP、端口列表示例，Web 端保存配置只替换对应行，不会抹掉注释。
+
+## 探测原理与适用边界
+
+- ICMP 使用 `surge-ping` 的非特权 datagram socket，通常无需管理员权限；若系统禁止创建该 socket，会自动降级为 TCP + ARP，日志中会有提示。
+- TCP 探测能发现开放了常见端口的设备；部分设备只响应 ICMP 但无开放端口，此时依赖 ICMP 通道。
+- ARP 缓存只反映近期通信过的设备，作为 MAC 补全手段，不作为在线判据。
+- 防火墙可能过滤 ICMP 或部分端口；若某些设备长期显示离线但确实在线，可在「参数设置」里调整端口列表或增大超时。
+
+## HTTP 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/snapshot` | 完整快照（统计/设备/趋势/事件/配置/扫描信息） |
+| GET | `/api/devices` | 设备清单 |
+| GET | `/api/events?limit=200&hours=24` | 状态变更事件 |
+| GET | `/api/devices/{ip}/history?limit=500` | 单 IP 状态变更历史 |
+| GET | `/api/devices/{ip}/usage?limit=200` | 单 IP 的 MAC / 使用时间区间 |
+| PUT | `/api/config` | 运行时修改阈值 |
+| GET | `/api/scan` | 立即触发一轮扫描 |
+| GET | `/api/occupancy?subnet=192.168.1.0/24&minutes=1440&bucket=1800` | 坐席占用点阵四象图数据与汇总（`minutes` 优先，兼容旧 `hours`，范围 5 分钟 ~ 7 天） |
+| WS | `/ws` | 实时快照与事件推送 |
+
+`snapshot.domains` 返回每个域的独立统计、趋势与设备清单；`occupancy` 中 `cells` 的值为 `0=未采集 / 1=在线 / 2=离线`，`full_online` 表示所选时段每个时间桶都在线，`long_online` 表示在线桶占全部时间桶的比例 ≥ 80%。`rows` 每项还返回 `online_buckets` / `known_buckets` / `current_online` / `total_online_ms`，供前端计算在线率并划入四象（在线率 = `online_buckets / known_buckets`，80% 为长期/偶发分界，上排当前在线、下排当前离线）。占用数据由状态变更事件还原，因此时间精度受 `offline_threshold` 与历史保留天数影响。
+
+## 数据
+
+默认写入 `data/lan-watch.db`（WAL 模式）。`events` 表只保存状态变更（不是每轮探测都写），`devices` 表保存当前状态与累计指标，`ip_usage` 表保存 IP/MAC 使用时间区间（长期在线只更新最近探测时间，不重复插行）。启动即清理一次，之后每 60 轮按 `history_retention_days` 清理过期事件/区间/失联设备并截断 WAL；Web 修改保留天数会立即清理。趋势与占用图按查询时间窗口读取事件并用窗口前最后状态做基线，因此历史量很大时也只处理窗口内数据。
+
+## 开发检查
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```

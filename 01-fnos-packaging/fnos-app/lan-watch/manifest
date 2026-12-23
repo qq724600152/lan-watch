@@ -1,0 +1,15 @@
+appname               = lan-watch
+version               = 0.1.0
+display_name          = LAN Watch 局域网在线监控
+desc                  = 局域网 IP 在线状态统计与可视化：自动探测 ICMP/TCP、ARP 补全 MAC、按 CIDR 域分组显示实时状态网格、点阵四象图、在线时长与 MAC 使用区间、90 天自维护。原生运行非 Docker。桌面入口仅管理员可见，访问 http://<NAS的IP>:8787 ；首次打开请在「参数设置」填写扫描网段（默认不扫描本机网卡所有 IP）。注意：Web 接口无登录鉴权，默认 0.0.0.0 仅对 NAS 局域网开放，请按网络环境用防火墙限制来源 IP。
+arch                  = x86_64
+platform              = x86
+source                = thirdparty
+maintainer            = LAN Watch
+distributor           = LAN Watch
+desktop_uidir         = ui
+desktop_applaunchname = lan-watch.Application
+service_port          = 8787
+checkport             = true
+ctl_stop              = true
+disable_authorization_path = true

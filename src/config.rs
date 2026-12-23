@@ -1,0 +1,517 @@
+use clap::Parser;
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "lan-watch",
+    version,
+    about = "局域网 IP 在线状态统计与可视化工具"
+)]
+pub struct Cli {
+    /// 配置文件路径（不存在时自动生成默认配置）
+    #[arg(short, long, default_value = "config.toml")]
+    pub config: PathBuf,
+
+    /// 覆盖 Web 监听端口
+    #[arg(short, long)]
+    pub port: Option<u16>,
+
+    /// 覆盖 Web 监听地址（默认仅本机 127.0.0.1；0.0.0.0 会开放给局域网）
+    #[arg(long)]
+    pub listen: Option<String>,
+
+    /// 覆盖数据目录
+    #[arg(short = 'd', long)]
+    pub data_dir: Option<PathBuf>,
+
+    /// 禁用 ICMP 探测（仅使用 TCP + ARP）
+    #[arg(long)]
+    pub no_icmp: bool,
+
+    /// 禁用 TCP 端口探测（仅使用 ICMP + ARP）
+    #[arg(long)]
+    pub no_tcp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Web 界面监听地址
+    pub listen: String,
+    pub port: u16,
+
+    /// SQLite 数据库存放目录
+    pub data_dir: PathBuf,
+
+    /// 待扫描网段，留空则自动检测本机所有 IPv4 网段
+    pub subnets: Vec<String>,
+    /// 从扫描列表中排除的 IP
+    pub exclude_ips: Vec<String>,
+
+    /// 两轮扫描之间的间隔（秒）
+    pub scan_interval_secs: u64,
+    /// 单次 TCP 连接超时（毫秒）
+    pub tcp_timeout_ms: u64,
+    /// 单次 ICMP 回显超时（毫秒）
+    pub icmp_timeout_ms: u64,
+    /// 并发探测的 IP 数量
+    pub concurrency: usize,
+    /// TCP 探测端口列表
+    pub ports: Vec<u16>,
+
+    pub enable_icmp: bool,
+    pub enable_tcp: bool,
+    pub enable_arp: bool,
+
+    /// 连续失败多少轮后才判定离线（抗抖动）
+    pub offline_threshold: u32,
+    /// 历史事件保留天数
+    pub history_retention_days: u32,
+    /// 每隔多少轮刷新一次 ARP 缓存
+    pub arp_refresh_every: u32,
+    /// 每轮扫描后保留多少条新事件推送给前端
+    pub trend_hours: u32,
+
+    pub log_level: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1".into(),
+            port: 8787,
+            data_dir: PathBuf::from("data"),
+            subnets: Vec::new(),
+            exclude_ips: Vec::new(),
+            scan_interval_secs: 10,
+            tcp_timeout_ms: 350,
+            icmp_timeout_ms: 700,
+            concurrency: 128,
+            ports: vec![80, 443, 445, 22, 8080, 3389],
+            enable_icmp: true,
+            enable_tcp: true,
+            enable_arp: true,
+            offline_threshold: 2,
+            history_retention_days: 90,
+            arp_refresh_every: 3,
+            trend_hours: 24,
+            log_level: "info".into(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
+        if !path.exists() {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let default = Self::default();
+            fs::write(path, include_str!("../config.toml"))?;
+            tracing::info!("已生成带注释的默认配置文件: {}", path.display());
+            return Ok(default);
+        }
+        let text = fs::read_to_string(path)?;
+        let cfg: Self = toml::from_str(&text)?;
+        Ok(cfg)
+    }
+
+    /// 解析为可直接绑定的 SocketAddr；IPv6 由标准库自动补方括号。
+    pub fn bind_addr(&self) -> anyhow::Result<SocketAddr> {
+        let ip: IpAddr = self.listen.trim().parse().map_err(|_| {
+            anyhow::anyhow!(
+                "listen 必须是 IP 地址（如 127.0.0.1 或 0.0.0.0），当前值: {}",
+                self.listen
+            )
+        })?;
+        Ok(SocketAddr::new(ip, self.port))
+    }
+
+    /// 是否监听所有网卡：仅当用户显式配置通配地址时为真。
+    pub fn is_public_listen(&self) -> bool {
+        self.listen
+            .trim()
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_unspecified())
+            .unwrap_or(false)
+    }
+
+    /// 日志展示用：通配地址替换为回环地址，便于用户直接打开。
+    pub fn display_addr(&self) -> anyhow::Result<SocketAddr> {
+        let bound = self.bind_addr()?;
+        if !bound.ip().is_unspecified() {
+            return Ok(bound);
+        }
+        let loopback: IpAddr = if bound.is_ipv4() {
+            "127.0.0.1".parse()?
+        } else {
+            "::1".parse()?
+        };
+        Ok(SocketAddr::new(loopback, self.port))
+    }
+
+    /// 只改写指定字段所在的行，保留用户手写注释与示例。
+    /// 写入值取自校验后的 Config，保证文件里存的与运行时实际生效的一致。
+    pub fn save_patch(path: &Path, cfg: &Config, patch: &ConfigPatch) -> anyhow::Result<()> {
+        let text = fs::read_to_string(path)?;
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        for key in patch.keys() {
+            let Some(value) = cfg.toml_value(key) else {
+                continue;
+            };
+            let trimmed_key = format!("{key} =");
+            let compact_key = format!("{key}=");
+            if let Some(line) = lines.iter_mut().find(|line| {
+                let trimmed = line.trim_start();
+                trimmed.starts_with(&trimmed_key) || trimmed.starts_with(&compact_key)
+            }) {
+                let comment = line
+                    .find('#')
+                    .map(|index| line[index..].to_string())
+                    .unwrap_or_default();
+                *line = if comment.is_empty() {
+                    format!("{key} = {value}")
+                } else {
+                    format!("{key} = {value}  {comment}")
+                };
+            } else {
+                lines.push(format!("{key} = {value}"));
+            }
+        }
+        let mut output = lines.join("\n");
+        output.push('\n');
+        atomic_write(path, &output)
+    }
+
+    /// 按字段名返回校验后的 TOML 值。
+    fn toml_value(&self, key: &str) -> Option<String> {
+        Some(match key {
+            "subnets" => format_string_array(&self.subnets),
+            "exclude_ips" => format_string_array(&self.exclude_ips),
+            "scan_interval_secs" => self.scan_interval_secs.to_string(),
+            "tcp_timeout_ms" => self.tcp_timeout_ms.to_string(),
+            "icmp_timeout_ms" => self.icmp_timeout_ms.to_string(),
+            "concurrency" => self.concurrency.to_string(),
+            "offline_threshold" => self.offline_threshold.to_string(),
+            "history_retention_days" => self.history_retention_days.to_string(),
+            "trend_hours" => self.trend_hours.to_string(),
+            "ports" => format!(
+                "[{}]",
+                self.ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "enable_icmp" => self.enable_icmp.to_string(),
+            "enable_tcp" => self.enable_tcp.to_string(),
+            "enable_arp" => self.enable_arp.to_string(),
+            _ => return None,
+        })
+    }
+
+    pub fn apply_cli(&mut self, cli: &Cli) {
+        if let Some(port) = cli.port {
+            self.port = port;
+        }
+        if let Some(listen) = &cli.listen {
+            self.listen = listen.clone();
+        }
+        if let Some(dir) = &cli.data_dir {
+            self.data_dir = dir.clone();
+        }
+        if cli.no_icmp {
+            self.enable_icmp = false;
+        }
+        if cli.no_tcp {
+            self.enable_tcp = false;
+        }
+    }
+
+    pub fn validate(&mut self) -> anyhow::Result<()> {
+        self.bind_addr()?;
+        self.scan_interval_secs = self.scan_interval_secs.clamp(1, 86_400);
+        self.tcp_timeout_ms = self.tcp_timeout_ms.clamp(20, 10_000);
+        self.icmp_timeout_ms = self.icmp_timeout_ms.clamp(20, 10_000);
+        self.concurrency = self.concurrency.clamp(1, 4096);
+        self.offline_threshold = self.offline_threshold.clamp(1, 60);
+        self.history_retention_days = self.history_retention_days.clamp(1, 3650);
+        self.arp_refresh_every = self.arp_refresh_every.clamp(1, 3600);
+        self.trend_hours = self.trend_hours.clamp(1, 720);
+        self.ports.retain(|p| *p != 0);
+        self.ports.sort_unstable();
+        self.ports.dedup();
+        for subnet in &self.subnets {
+            subnet
+                .trim()
+                .parse::<IpNet>()
+                .map_err(|_| anyhow::anyhow!("subnets 中存在非法 CIDR: {subnet}"))?;
+        }
+        for ip in &self.exclude_ips {
+            ip.trim()
+                .parse::<IpAddr>()
+                .map_err(|_| anyhow::anyhow!("exclude_ips 中存在非法 IP: {ip}"))?;
+        }
+        if !self.enable_icmp && !self.enable_tcp {
+            anyhow::bail!("enable_icmp 与 enable_tcp 不能同时为 false");
+        }
+        Ok(())
+    }
+
+    pub fn excluded(&self) -> Vec<IpAddr> {
+        self.exclude_ips
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect()
+    }
+}
+
+/// 前端可调整的运行时参数（不会覆盖监听地址、数据目录等启动参数）。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConfigPatch {
+    pub subnets: Option<Vec<String>>,
+    pub exclude_ips: Option<Vec<String>>,
+    pub scan_interval_secs: Option<u64>,
+    pub tcp_timeout_ms: Option<u64>,
+    pub icmp_timeout_ms: Option<u64>,
+    pub concurrency: Option<usize>,
+    pub ports: Option<Vec<u16>>,
+    pub enable_icmp: Option<bool>,
+    pub enable_tcp: Option<bool>,
+    pub enable_arp: Option<bool>,
+    pub offline_threshold: Option<u32>,
+    pub history_retention_days: Option<u32>,
+    pub trend_hours: Option<u32>,
+}
+
+impl ConfigPatch {
+    pub fn apply(self, cfg: &mut Config) {
+        macro_rules! maybe {
+            ($field:ident) => {
+                if let Some(v) = self.$field {
+                    cfg.$field = v;
+                }
+            };
+        }
+        maybe!(subnets);
+        maybe!(exclude_ips);
+        maybe!(scan_interval_secs);
+        maybe!(tcp_timeout_ms);
+        maybe!(icmp_timeout_ms);
+        maybe!(concurrency);
+        maybe!(ports);
+        maybe!(enable_icmp);
+        maybe!(enable_tcp);
+        maybe!(enable_arp);
+        maybe!(offline_threshold);
+        maybe!(history_retention_days);
+        maybe!(trend_hours);
+    }
+
+    /// 本次请求实际包含了哪些字段（只写这些字段，避免覆盖用户手改内容）。
+    pub fn keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        macro_rules! present {
+            ($field:ident) => {
+                if self.$field.is_some() {
+                    keys.push(stringify!($field));
+                }
+            };
+        }
+        present!(subnets);
+        present!(exclude_ips);
+        present!(scan_interval_secs);
+        present!(tcp_timeout_ms);
+        present!(icmp_timeout_ms);
+        present!(concurrency);
+        present!(ports);
+        present!(enable_icmp);
+        present!(enable_tcp);
+        present!(enable_arp);
+        present!(offline_threshold);
+        present!(history_retention_days);
+        present!(trend_hours);
+        keys
+    }
+}
+
+/// 先写临时文件再原子替换；Windows 上替换失败时回退直写，避免配置半截落盘。
+fn atomic_write(path: &Path, content: &str) -> anyhow::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    fs::write(&temp, content)?;
+    match fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            tracing::warn!("配置原子替换失败，回退直写: {err}");
+            fs::write(path, content)?;
+            let _ = fs::remove_file(&temp);
+            Ok(())
+        }
+    }
+}
+
+fn format_string_array(values: &[String]) -> String {
+    let escaped = values
+        .iter()
+        .map(|value| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect::<Vec<_>>();
+    format!("[{}]", escaped.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_clamps_out_of_range_values() {
+        let mut cfg = Config {
+            scan_interval_secs: 0,
+            concurrency: 100_000,
+            ports: vec![80, 80, 443, 0],
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.scan_interval_secs, 1);
+        assert_eq!(cfg.concurrency, 4096);
+        assert_eq!(cfg.ports, vec![80, 443]);
+    }
+
+    #[test]
+    fn validate_requires_at_least_one_probe_method() {
+        let mut cfg = Config {
+            enable_icmp: false,
+            enable_tcp: false,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn default_listen_is_loopback_only() {
+        let cfg = Config::default();
+        assert_eq!(cfg.listen, "127.0.0.1");
+        assert!(!cfg.is_public_listen());
+        assert_eq!(cfg.bind_addr().unwrap().to_string(), "127.0.0.1:8787");
+        assert_eq!(cfg.display_addr().unwrap().to_string(), "127.0.0.1:8787");
+    }
+
+    #[test]
+    fn public_listen_is_detected_and_formats_ipv6() {
+        let cfg = Config {
+            listen: "0.0.0.0".into(),
+            ..Default::default()
+        };
+        assert!(cfg.is_public_listen());
+        assert_eq!(cfg.bind_addr().unwrap().to_string(), "0.0.0.0:8787");
+        assert_eq!(cfg.display_addr().unwrap().to_string(), "127.0.0.1:8787");
+
+        let cfg_v6 = Config {
+            listen: "::".into(),
+            ..Default::default()
+        };
+        assert!(cfg_v6.is_public_listen());
+        assert_eq!(cfg_v6.bind_addr().unwrap().to_string(), "[::]:8787");
+        assert_eq!(cfg_v6.display_addr().unwrap().to_string(), "[::1]:8787");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_listen() {
+        let mut cfg = Config {
+            listen: "not-an-ip".into(),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn cli_can_override_listen() {
+        let cli = Cli {
+            config: PathBuf::from("config.toml"),
+            port: None,
+            listen: Some("0.0.0.0".into()),
+            data_dir: None,
+            no_icmp: false,
+            no_tcp: false,
+        };
+        let mut cfg = Config::default();
+        cfg.apply_cli(&cli);
+        assert_eq!(cfg.listen, "0.0.0.0");
+        assert!(cfg.is_public_listen());
+    }
+
+    #[test]
+    fn save_patch_preserves_comments() {
+        let path =
+            std::env::temp_dir().join(format!("lan-watch-config-test-{}.toml", std::process::id()));
+        fs::write(
+            &path,
+            "# 我的注释\nscan_interval_secs = 10  # 扫描间隔\nports = [80]\n",
+        )
+        .unwrap();
+        let patch = ConfigPatch {
+            scan_interval_secs: Some(5),
+            ..Default::default()
+        };
+        let cfg = Config {
+            scan_interval_secs: 5,
+            ..Default::default()
+        };
+        Config::save_patch(&path, &cfg, &patch).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(text.contains("# 我的注释"));
+        assert!(text.contains("scan_interval_secs = 5  # 扫描间隔"));
+        assert!(text.contains("ports = [80]"));
+    }
+
+    #[test]
+    fn save_patch_writes_clamped_values() {
+        let path =
+            std::env::temp_dir().join(format!("lan-watch-clamp-test-{}.toml", std::process::id()));
+        fs::write(&path, "concurrency = 8\n").unwrap();
+        let patch = ConfigPatch {
+            concurrency: Some(999_999),
+            ..Default::default()
+        };
+        let mut cfg = Config {
+            concurrency: 999_999,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        Config::save_patch(&path, &cfg, &patch).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(text.contains("concurrency = 4096"));
+    }
+
+    #[test]
+    fn validate_rejects_invalid_cidr_and_exclude_ip() {
+        let mut cfg = Config {
+            subnets: vec!["bad-cidr".into()],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config {
+            exclude_ips: vec!["999.1.1.1".into()],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn config_round_trips_through_toml() {
+        let cfg = Config::default();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.port, cfg.port);
+        assert_eq!(parsed.ports, cfg.ports);
+        assert_eq!(parsed.offline_threshold, cfg.offline_threshold);
+    }
+}

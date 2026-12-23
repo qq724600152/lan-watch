@@ -1,0 +1,27 @@
+[
+  {
+    "stepTitle": "卸载 LAN Watch",
+    "items": [
+      {
+        "type": "radio",
+        "field": "wizard_data_action",
+        "label": "应用数据处理",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留数据（推荐）- 保留数据库、配置与日志，便于重装或升级排障",
+            "value": "keep"
+          },
+          {
+            "label": "删除数据 - 永久删除数据库、配置与日志，不可恢复",
+            "value": "delete"
+          }
+        ]
+      },
+      {
+        "type": "tips",
+        "helpText": "默认「保留数据」。选择「删除数据」前请确认已导出需要的历史记录；该操作不可撤销。"
+      }
+    ]
+  }
+]

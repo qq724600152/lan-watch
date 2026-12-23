@@ -1,0 +1,1276 @@
+use crate::net::{ProbeResult, ip_in_cidr};
+use chrono::{DateTime, Local};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DeviceDto {
+    pub ip: String,
+    pub mac: Option<String>,
+    pub hostname: Option<String>,
+    pub online: bool,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub online_since: Option<i64>,
+    pub total_online_ms: i64,
+    pub sessions: u32,
+    pub latency_ms: Option<f64>,
+    pub method: Option<String>,
+    pub probes: u32,
+    pub hits: u32,
+    pub availability: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventDto {
+    pub id: i64,
+    pub ip: String,
+    pub ts: i64,
+    pub kind: String,
+    pub latency_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatsDto {
+    pub total: usize,
+    pub online: usize,
+    pub offline: usize,
+    pub online_rate: f64,
+    pub total_online_ms: i64,
+    pub sessions: u32,
+    pub avg_latency_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TrendDto {
+    pub from: i64,
+    pub bucket_ms: i64,
+    pub counts: Vec<usize>,
+}
+
+/// 坐席占用矩阵中的一行：一个 IP 在连续时间桶里的状态。
+/// cells: 0 = 未采集，1 = 在线，2 = 离线。
+#[derive(Debug, Clone, Serialize)]
+pub struct OccupancyRow {
+    pub ip: String,
+    pub mac: Option<String>,
+    pub hostname: Option<String>,
+    pub cells: Vec<u8>,
+    pub online_buckets: usize,
+    pub known_buckets: usize,
+    pub full_online: bool,
+    pub long_online: bool,
+    pub current_online: bool,
+    pub total_online_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OccupancySummary {
+    pub ip_count: usize,
+    pub online_now: usize,
+    pub offline_now: usize,
+    pub full_online_count: usize,
+    pub long_online_count: usize,
+    pub total_up: usize,
+    pub total_down: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OccupancyDto {
+    pub from: i64,
+    pub to: i64,
+    pub bucket_ms: i64,
+    pub subnet: String,
+    pub buckets: Vec<i64>,
+    pub labels: Vec<String>,
+    pub rows: Vec<OccupancyRow>,
+    pub bucket_online: Vec<usize>,
+    pub bucket_offline: Vec<usize>,
+    pub bucket_up: Vec<usize>,
+    pub bucket_down: Vec<usize>,
+    pub summary: OccupancySummary,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawEvent {
+    pub ts: i64,
+    pub ip: String,
+    pub kind: String,
+}
+
+/// 一个 IP 的一段使用区间：同一 MAC 连续在线期间只保留一行，
+/// 每次探测只更新 last_seen，避免长期在线设备反复写行。
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageDto {
+    pub id: i64,
+    pub ip: String,
+    pub mac: Option<String>,
+    pub hostname: Option<String>,
+    pub start_ts: i64,
+    pub end_ts: Option<i64>,
+    pub last_seen: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PruneStats {
+    pub events: usize,
+    pub devices: usize,
+    pub usage: usize,
+    pub cutoff: i64,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct StoreCounts {
+    pub devices: usize,
+    pub events: usize,
+    pub usage: usize,
+    pub db_bytes: i64,
+}
+
+/// 网格着色用的近期活动标记，按 IP 批量返回，避免每格一次查询。
+#[derive(Debug, Clone, Default)]
+pub struct RecentActivity {
+    /// 最近一次判定离线的时间戳（事件落库时间，即"开始计算"的时刻）。
+    pub last_offline_ts: Option<i64>,
+    /// 48 小时内该 IP 上出现了不同的 MAC / 设备。
+    pub mac_changed: bool,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+type DeviceRow = (
+    i64,
+    bool,
+    Option<i64>,
+    u32,
+    u32,
+    u32,
+    u32,
+    Option<f64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+impl Store {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS devices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip TEXT NOT NULL UNIQUE,
+                ip_num INTEGER NOT NULL DEFAULT 0,
+                mac TEXT,
+                hostname TEXT,
+                first_seen INTEGER NOT NULL,
+                last_seen INTEGER NOT NULL,
+                is_online INTEGER NOT NULL DEFAULT 0,
+                online_since INTEGER,
+                miss_streak INTEGER NOT NULL DEFAULT 0,
+                total_online_ms INTEGER NOT NULL DEFAULT 0,
+                sessions INTEGER NOT NULL DEFAULT 0,
+                latency_ms REAL,
+                method TEXT,
+                probes INTEGER NOT NULL DEFAULT 0,
+                hits INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_devices_ip_num ON devices(ip_num);
+
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip TEXT NOT NULL,
+                ts INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                latency_ms REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+            CREATE INDEX IF NOT EXISTS idx_events_ip_ts ON events(ip, ts);
+
+            CREATE TABLE IF NOT EXISTS ip_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip TEXT NOT NULL,
+                mac TEXT,
+                hostname TEXT,
+                start_ts INTEGER NOT NULL,
+                end_ts INTEGER,
+                last_seen INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_ip_start ON ip_usage(ip, start_ts);
+            CREATE INDEX IF NOT EXISTS idx_usage_open ON ip_usage(end_ts, last_seen);
+            "#,
+        )?;
+        let has_method = {
+            let mut stmt = conn.prepare("PRAGMA table_info(devices)")?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            names.iter().any(|name| name == "method")
+        };
+        if !has_method {
+            conn.execute("ALTER TABLE devices ADD COLUMN method TEXT", [])?;
+        }
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.close_stale_sessions(now_ms())?;
+        Ok(store)
+    }
+
+    /// 进程重启后把遗留的在线会话在启动时刻关闭，避免把停机时间算进在线时长。
+    fn close_stale_sessions(&self, ts: i64) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt =
+            conn.prepare("SELECT ip, online_since, last_seen FROM devices WHERE is_online = 1")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let tx = conn.unchecked_transaction()?;
+        for (ip, since, last_seen) in rows {
+            let end = last_seen.max(since).min(ts);
+            let elapsed = (end - since).max(0);
+            tx.execute(
+                "UPDATE devices SET is_online = 0, online_since = NULL, miss_streak = 0, \
+                 total_online_ms = total_online_ms + ?2 WHERE ip = ?1",
+                params![ip, elapsed],
+            )?;
+            let last_kind: Option<String> = tx
+                .query_row(
+                    "SELECT kind FROM events WHERE ip = ?1 ORDER BY ts DESC, id DESC LIMIT 1",
+                    params![ip],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if last_kind.as_deref() != Some("offline") {
+                tx.execute(
+                    "INSERT INTO events (ip, ts, kind, latency_ms) VALUES (?1, ?2, 'offline', NULL)",
+                    params![ip, ts],
+                )?;
+            }
+            tx.execute(
+                "UPDATE ip_usage SET end_ts = ?2 WHERE ip = ?1 AND end_ts IS NULL",
+                params![ip, ts],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn apply_sweep(
+        &self,
+        results: &[ProbeResult],
+        arp: &HashMap<IpAddr, String>,
+        offline_threshold: u32,
+        ts: i64,
+    ) -> anyhow::Result<Vec<EventDto>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let tx = conn.unchecked_transaction()?;
+        let mut events = Vec::new();
+
+        for result in results {
+            // 探测结果来自网络栈，写入前做基本校验，避免 NaN/负延迟污染统计。
+            let latency_ms = if result.latency_ms.is_finite() && result.latency_ms >= 0.0 {
+                result.latency_ms.min(60_000.0)
+            } else {
+                0.0
+            };
+            let key = result.ip.to_string();
+            let existing: Option<DeviceRow> = tx
+                .query_row(
+                    "SELECT id, is_online, online_since, miss_streak, probes, hits, sessions, latency_ms, mac, hostname, method \
+                     FROM devices WHERE ip = ?1",
+                    params![key],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get::<_, i32>(1)? != 0,
+                            row.get(2)?,
+                            row.get::<_, i64>(3)? as u32,
+                            row.get::<_, i64>(4)? as u32,
+                            row.get::<_, i64>(5)? as u32,
+                            row.get::<_, i64>(6)? as u32,
+                            row.get(7)?,
+                            row.get(8)?,
+                            row.get(9)?,
+                            row.get(10)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            let mac = arp.get(&result.ip).cloned();
+            let old_streak = existing.as_ref().map(|e| e.3).unwrap_or(0);
+            let (
+                id,
+                was_online,
+                online_since,
+                _probes,
+                _hits,
+                sessions,
+                old_latency,
+                effective_mac,
+                mac_changed,
+            ) = match existing {
+                Some((
+                    id,
+                    on,
+                    since,
+                    _streak,
+                    probes,
+                    hits,
+                    sessions,
+                    latency,
+                    old_mac,
+                    _old_host,
+                    _old_method,
+                )) => {
+                    let changed = mac.is_some() && mac != old_mac;
+                    let merged_mac = mac.or_else(|| old_mac.clone());
+                    tx.execute(
+                        "UPDATE devices SET mac = ?2 WHERE id = ?1",
+                        params![id, merged_mac],
+                    )?;
+                    (
+                        id, on, since, probes, hits, sessions, latency, merged_mac, changed,
+                    )
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO devices (ip, ip_num, first_seen, last_seen, mac) VALUES (?1, ?2, ?3, ?3, ?4)",
+                        params![key, ip_to_num(result.ip), ts, mac],
+                    )?;
+                    let id = tx.last_insert_rowid();
+                    (id, false, None, 0, 0, 0, None, None, false)
+                }
+            };
+
+            let latency = if result.online {
+                Some(match old_latency {
+                    Some(old) if old > 0.0 => old * 0.7 + latency_ms * 0.3,
+                    _ => latency_ms,
+                })
+            } else {
+                old_latency
+            };
+
+            let mut new_since = online_since;
+            let mut sessions = sessions;
+            let mut event_kind = None;
+
+            if result.online {
+                if !was_online {
+                    new_since = Some(ts);
+                    sessions += 1;
+                    event_kind = Some("online");
+                }
+                tx.execute(
+                    "UPDATE devices SET is_online = 1, online_since = ?2, miss_streak = 0, \
+                     last_seen = ?3, latency_ms = ?4, probes = probes + 1, hits = hits + 1, sessions = ?5, \
+                     method = ?6 WHERE id = ?1",
+                    params![id, new_since, ts, latency, sessions, result.method],
+                )?;
+            } else {
+                let current_streak = old_streak.saturating_add(1);
+                if was_online {
+                    tx.execute(
+                        "UPDATE devices SET miss_streak = ?3, probes = probes + 1, latency_ms = ?2 WHERE id = ?1",
+                        params![id, latency, current_streak],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE devices SET miss_streak = ?2, probes = probes + 1 WHERE id = ?1",
+                        params![id, current_streak],
+                    )?;
+                }
+                if was_online && current_streak >= offline_threshold {
+                    let elapsed = online_since.map(|since| (ts - since).max(0)).unwrap_or(0);
+                    event_kind = Some("offline");
+                    tx.execute(
+                        "UPDATE devices SET is_online = 0, online_since = NULL, miss_streak = 0, \
+                         total_online_ms = total_online_ms + ?2 WHERE id = ?1",
+                        params![id, elapsed],
+                    )?;
+                }
+            }
+
+            if let Some(kind) = event_kind {
+                tx.execute(
+                    "INSERT INTO events (ip, ts, kind, latency_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        key,
+                        ts,
+                        kind,
+                        if kind == "online" {
+                            Some(latency_ms)
+                        } else {
+                            None
+                        }
+                    ],
+                )?;
+                events.push(EventDto {
+                    id: tx.last_insert_rowid(),
+                    ip: key.clone(),
+                    ts,
+                    kind: kind.to_string(),
+                    latency_ms: if kind == "online" {
+                        Some(latency_ms)
+                    } else {
+                        None
+                    },
+                });
+            }
+
+            // IP 使用区间：上线开新段，在线期间只更新 last_seen（长期在线不重复写行），
+            // 离线或 MAC 变化时闭合当前段。空数据（从未探测）不产生任何区间行。
+            match event_kind {
+                Some("online") => {
+                    tx.execute(
+                        "UPDATE ip_usage SET end_ts = ?2 WHERE ip = ?1 AND end_ts IS NULL",
+                        params![key, ts],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO ip_usage (ip, mac, hostname, start_ts, end_ts, last_seen) \
+                         VALUES (?1, ?2, NULL, ?3, NULL, ?3)",
+                        params![key, effective_mac, ts],
+                    )?;
+                }
+                Some(_) => {
+                    tx.execute(
+                        "UPDATE ip_usage SET end_ts = ?2 WHERE ip = ?1 AND end_ts IS NULL",
+                        params![key, ts],
+                    )?;
+                }
+                None if mac_changed && was_online => {
+                    tx.execute(
+                        "UPDATE ip_usage SET end_ts = ?2 WHERE ip = ?1 AND end_ts IS NULL",
+                        params![key, ts],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO ip_usage (ip, mac, hostname, start_ts, end_ts, last_seen) \
+                         VALUES (?1, ?2, NULL, ?3, NULL, ?3)",
+                        params![key, effective_mac, ts],
+                    )?;
+                }
+                None if result.online => {
+                    tx.execute(
+                        "UPDATE ip_usage SET last_seen = ?2 WHERE ip = ?1 AND end_ts IS NULL",
+                        params![key, ts],
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        tx.commit()?;
+        Ok(events)
+    }
+
+    pub fn set_hostname(&self, ip: &str, hostname: &str) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        conn.execute(
+            "UPDATE devices SET hostname = ?2 WHERE ip = ?1 AND (hostname IS NULL OR hostname = '')",
+            params![ip, hostname],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_devices(&self) -> anyhow::Result<Vec<DeviceDto>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT ip, mac, hostname, is_online, first_seen, last_seen, online_since, \
+             total_online_ms, sessions, latency_ms, method, probes, hits FROM devices ORDER BY ip_num, ip",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let probes: i64 = row.get(11)?;
+            let hits: i64 = row.get(12)?;
+            Ok(DeviceDto {
+                ip: row.get(0)?,
+                mac: row.get(1)?,
+                hostname: row.get(2)?,
+                online: row.get::<_, i32>(3)? != 0,
+                first_seen: row.get(4)?,
+                last_seen: row.get(5)?,
+                online_since: row.get(6)?,
+                total_online_ms: row.get(7)?,
+                sessions: row.get::<_, i64>(8)? as u32,
+                latency_ms: row.get(9)?,
+                method: row.get(10)?,
+                probes: probes as u32,
+                hits: hits as u32,
+                availability: if probes > 0 {
+                    hits as f64 / probes as f64
+                } else {
+                    0.0
+                },
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn stats(&self) -> anyhow::Result<StatsDto> {
+        Ok(stats_from_devices(&self.list_devices()?))
+    }
+
+    pub fn events(&self, limit: usize, since: i64) -> anyhow::Result<Vec<EventDto>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, ip, ts, kind, latency_ms FROM events WHERE ts >= ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since, limit as i64], map_event)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn device_events(&self, ip: &str, limit: usize) -> anyhow::Result<Vec<EventDto>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, ip, ts, kind, latency_ms FROM events WHERE ip = ?1 ORDER BY ts DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![ip, limit as i64], map_event)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// 单个 IP 的 MAC / 使用时间区间历史，按开始时间倒序。
+    pub fn device_usage(&self, ip: &str, limit: usize) -> anyhow::Result<Vec<UsageDto>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, ip, mac, hostname, start_ts, end_ts, last_seen FROM ip_usage \
+             WHERE ip = ?1 ORDER BY start_ts DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![ip, limit as i64], |row| {
+            Ok(UsageDto {
+                id: row.get(0)?,
+                ip: row.get(1)?,
+                mac: row.get(2)?,
+                hostname: row.get(3)?,
+                start_ts: row.get(4)?,
+                end_ts: row.get(5)?,
+                last_seen: row.get(6)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    pub fn trend(&self, hours: u32, buckets: usize) -> anyhow::Result<TrendDto> {
+        let to = now_ms();
+        let from = to - (hours as i64) * 3_600_000;
+        let bucket_ms = ((to - from) / buckets as i64).max(1);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+
+        let baseline: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN kind = 'online' THEN 1 ELSE -1 END), 0) FROM events WHERE ts < ?1",
+            params![from],
+            |row| row.get(0),
+        )?;
+
+        let mut stmt = conn
+            .prepare("SELECT ts, kind FROM events WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts, id")?;
+        let events = stmt
+            .query_map(params![from, to], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let mut current = baseline.max(0) as usize;
+        let mut counts = Vec::with_capacity(buckets);
+        let mut cursor = 0usize;
+        for index in 0..buckets {
+            let end = from + (index as i64 + 1) * bucket_ms;
+            while cursor < events.len() && events[cursor].0 <= end {
+                if events[cursor].1 == "online" {
+                    current += 1;
+                } else {
+                    current = current.saturating_sub(1);
+                }
+                cursor += 1;
+            }
+            counts.push(current);
+        }
+        Ok(TrendDto {
+            from,
+            bucket_ms,
+            counts,
+        })
+    }
+
+    /// 只读取时间窗口内的事件。数据爆炸时，固定取最早 N 条会让近期数据完全丢失，
+    /// 因此按 ts 下界过滤，并限制单窗口读取上限防止内存失控。
+    pub fn raw_events_since(&self, since: i64, limit: usize) -> anyhow::Result<Vec<RawEvent>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn
+            .prepare("SELECT ts, ip, kind FROM events WHERE ts >= ?1 ORDER BY ts, id LIMIT ?2")?;
+        let rows = stmt.query_map(params![since, limit as i64], |row| {
+            Ok(RawEvent {
+                ts: row.get(0)?,
+                ip: row.get(1)?,
+                kind: row.get(2)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// 窗口开始前每个 IP 的最后状态，用于还原窗口内的在线数/占用状态。
+    /// 用 SQL 窗口函数一次取回，避免把全部历史事件读进内存。
+    pub fn baseline_states(&self, before: i64) -> anyhow::Result<HashMap<String, bool>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT ip, kind FROM ( \
+                SELECT ip, kind, ROW_NUMBER() OVER (PARTITION BY ip ORDER BY ts DESC, id DESC) AS rn \
+                FROM events WHERE ts < ?1 \
+             ) WHERE rn = 1",
+        )?;
+        let rows = stmt.query_map(params![before], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)? == "online",
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<HashMap<_, _>>>()
+            .map_err(Into::into)
+    }
+
+    /// 指定 IP 集合（一个域）的在线数量趋势。
+    pub fn trend_for_ips(
+        &self,
+        hours: u32,
+        buckets: usize,
+        allowed: &HashSet<String>,
+    ) -> anyhow::Result<TrendDto> {
+        let to = now_ms();
+        let from = to - (hours as i64) * 3_600_000;
+        let bucket_ms = ((to - from) / buckets as i64).max(1);
+        let baseline = self
+            .baseline_states(from)?
+            .into_iter()
+            .filter(|(ip, _)| allowed.contains(ip))
+            .filter(|(_, online)| *online)
+            .count();
+        let events: Vec<RawEvent> = self
+            .raw_events_since(from, 1_000_000)?
+            .into_iter()
+            .filter(|event| allowed.contains(&event.ip))
+            .collect();
+
+        let mut current = baseline;
+        let mut counts = Vec::with_capacity(buckets);
+        let mut cursor = 0usize;
+        for index in 0..buckets {
+            let end = from + (index as i64 + 1) * bucket_ms;
+            while cursor < events.len() && events[cursor].ts <= end {
+                if events[cursor].kind == "online" {
+                    current += 1;
+                } else {
+                    current = current.saturating_sub(1);
+                }
+                cursor += 1;
+            }
+            counts.push(current);
+        }
+        Ok(TrendDto {
+            from,
+            bucket_ms,
+            counts,
+        })
+    }
+
+    /// 坐席占用矩阵：按 IP × 时间桶还原在线/离线/未采集状态。
+    pub fn occupancy(
+        &self,
+        cidr: Option<&str>,
+        span_secs: u32,
+        bucket_secs: u32,
+    ) -> anyhow::Result<OccupancyDto> {
+        let to = now_ms();
+        let bucket_ms = (bucket_secs.clamp(300, 21_600) as i64) * 1000;
+        let span = (span_secs.clamp(300, 604_800) as i64) * 1000;
+        let buckets = ((span + bucket_ms - 1) / bucket_ms).clamp(1, 720) as usize;
+        let from = to - buckets as i64 * bucket_ms;
+        let subnet = cidr.unwrap_or("全部网段").to_string();
+
+        let devices: Vec<DeviceDto> = self
+            .list_devices()?
+            .into_iter()
+            .filter(|device| match cidr {
+                Some(cidr) => device
+                    .ip
+                    .parse::<IpAddr>()
+                    .map(|ip| ip_in_cidr(ip, cidr))
+                    .unwrap_or(false),
+                None => true,
+            })
+            .collect();
+        let allowed: HashSet<String> = devices.iter().map(|d| d.ip.clone()).collect();
+
+        let mut grouped: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        for event in self.raw_events_since(from, 1_000_000)? {
+            if allowed.contains(&event.ip) {
+                grouped
+                    .entry(event.ip)
+                    .or_default()
+                    .push((event.ts, event.kind));
+            }
+        }
+        let baseline = self.baseline_states(from)?;
+        for values in grouped.values_mut() {
+            values.sort_by_key(|item| item.0);
+        }
+
+        let labels: Vec<String> = (0..buckets)
+            .map(|i| bucket_label(from + i as i64 * bucket_ms))
+            .collect();
+        let mut bucket_online = vec![0usize; buckets];
+        let mut bucket_offline = vec![0usize; buckets];
+        let mut bucket_up = vec![0usize; buckets];
+        let mut bucket_down = vec![0usize; buckets];
+        let mut rows = Vec::with_capacity(devices.len());
+
+        for device in &devices {
+            let events = grouped.get(&device.ip).cloned().unwrap_or_default();
+            let mut state = baseline.get(&device.ip).copied();
+            let mut cells = Vec::with_capacity(buckets);
+            let mut cursor = 0usize;
+            for index in 0..buckets {
+                let start = from + index as i64 * bucket_ms;
+                let end = start + bucket_ms;
+                while cursor < events.len() && events[cursor].0 < end {
+                    if events[cursor].0 >= start {
+                        let online = events[cursor].1 == "online";
+                        state = Some(online);
+                        if online {
+                            bucket_up[index] += 1;
+                        } else {
+                            bucket_down[index] += 1;
+                        }
+                    }
+                    cursor += 1;
+                }
+                let cell = match state {
+                    Some(true) => 1u8,
+                    Some(false) => 2u8,
+                    None => 0u8,
+                };
+                if cell == 1 {
+                    bucket_online[index] += 1;
+                } else if cell == 2 {
+                    bucket_offline[index] += 1;
+                }
+                cells.push(cell);
+            }
+            let online_buckets = cells.iter().filter(|cell| **cell == 1).count();
+            let known_buckets = cells.iter().filter(|cell| **cell != 0).count();
+            rows.push(OccupancyRow {
+                ip: device.ip.clone(),
+                mac: device.mac.clone(),
+                hostname: device.hostname.clone(),
+                cells,
+                online_buckets,
+                known_buckets,
+                full_online: known_buckets == buckets && online_buckets == buckets,
+                long_online: online_buckets as f64 / buckets as f64 >= 0.8,
+                current_online: device.online,
+                total_online_ms: device.total_online_ms,
+            });
+        }
+
+        let mut bucket_list = Vec::with_capacity(buckets);
+        for index in 0..buckets {
+            bucket_list.push(from + index as i64 * bucket_ms);
+        }
+        let summary = OccupancySummary {
+            ip_count: rows.len(),
+            online_now: rows.iter().filter(|row| row.current_online).count(),
+            offline_now: rows.iter().filter(|row| !row.current_online).count(),
+            full_online_count: rows.iter().filter(|row| row.full_online).count(),
+            long_online_count: rows.iter().filter(|row| row.long_online).count(),
+            total_up: bucket_up.iter().sum(),
+            total_down: bucket_down.iter().sum(),
+        };
+        Ok(OccupancyDto {
+            from,
+            to,
+            bucket_ms,
+            subnet,
+            buckets: bucket_list,
+            labels,
+            rows,
+            bucket_online,
+            bucket_offline,
+            bucket_up,
+            bucket_down,
+            summary,
+        })
+    }
+
+    /// 自清理：删除超过保留期的事件、MAC 使用段、长期失联设备，并回收 WAL。
+    /// 全部删除在单事务内完成，返回各类清理数量供 UI 展示。
+    pub fn prune(&self, retention_days: u32) -> anyhow::Result<PruneStats> {
+        let at = now_ms();
+        let cutoff = at - (retention_days as i64) * 86_400_000;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let tx = conn.unchecked_transaction()?;
+        let events = tx.execute("DELETE FROM events WHERE ts < ?1", params![cutoff])?;
+        let usage = tx.execute(
+            "DELETE FROM ip_usage WHERE end_ts IS NOT NULL AND end_ts < ?1",
+            params![cutoff],
+        )? + tx.execute(
+            "DELETE FROM ip_usage WHERE end_ts IS NULL AND last_seen < ?1",
+            params![cutoff],
+        )?;
+        // 设备本身只在长期失联且保留期内没有任何事件时才清理，避免丢失还在活跃的历史。
+        let devices = tx.execute(
+            "DELETE FROM devices WHERE last_seen < ?1 AND NOT EXISTS \
+             (SELECT 1 FROM events e WHERE e.ip = devices.ip)",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        let stats = PruneStats {
+            events,
+            devices,
+            usage,
+            cutoff,
+            at,
+        };
+        // SQLite 默认只把删除后的空闲页留给后续写入，文件不会变小；
+        // 删除量较大时做一次 VACUUM 真正把空间还给系统。
+        if stats.events + stats.devices + stats.usage >= 1000
+            && let Err(err) = conn.execute_batch("VACUUM")
+        {
+            tracing::warn!("数据库空间回收（VACUUM）失败: {err}");
+        }
+        // WAL 截断，避免长时间运行后 -wal 文件无限增长。
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        });
+        Ok(stats)
+    }
+
+    /// 一次性取出每个 IP 的最近离线时间与 48 小时内 MAC 变化标记。
+    pub fn recent_activity(&self, now: i64) -> anyhow::Result<HashMap<String, RecentActivity>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut result: HashMap<String, RecentActivity> = HashMap::new();
+
+        let mut offline = conn.prepare(
+            "SELECT ip, MAX(ts) FROM events WHERE kind = 'offline' AND ts <= ?1 GROUP BY ip",
+        )?;
+        let rows = offline.query_map(params![now], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (ip, ts) = row?;
+            result.entry(ip).or_default().last_offline_ts = Some(ts);
+        }
+        drop(offline);
+
+        // MAC 变化：48 小时内出现与窗口前不同的 MAC，或窗口内自身出现多个 MAC。
+        let mac_cutoff = now - 48 * 3_600_000;
+        let mut usage =
+            conn.prepare("SELECT ip, mac, start_ts FROM ip_usage ORDER BY ip, start_ts, id")?;
+        let rows = usage.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        let mut previous_macs: HashMap<String, Option<String>> = HashMap::new();
+        let mut window_macs: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in rows {
+            let (ip, mac, start) = row?;
+            let entries = result.entry(ip.clone()).or_default();
+            if start >= mac_cutoff {
+                if let Some(ref mac) = mac {
+                    window_macs
+                        .entry(ip.clone())
+                        .or_default()
+                        .insert(mac.clone());
+                }
+                let prev = previous_macs.get(&ip).cloned().flatten();
+                if let (Some(ref current), Some(ref prev)) = (mac, prev)
+                    && current != prev
+                {
+                    entries.mac_changed = true;
+                }
+            } else {
+                previous_macs.insert(ip, mac);
+            }
+        }
+        drop(usage);
+        for (ip, macs) in window_macs {
+            if macs.len() > 1 {
+                result.entry(ip).or_default().mac_changed = true;
+            }
+        }
+        Ok(result)
+    }
+
+    /// 供快照展示的数据量统计。
+    pub fn counts(&self) -> anyhow::Result<StoreCounts> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let scalar = |sql: &str| -> anyhow::Result<usize> {
+            Ok(conn
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap_or(0) as usize)
+        };
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap_or(0);
+        let page_size: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap_or(0);
+        Ok(StoreCounts {
+            devices: scalar("SELECT COUNT(*) FROM devices")?,
+            events: scalar("SELECT COUNT(*) FROM events")?,
+            usage: scalar("SELECT COUNT(*) FROM ip_usage")?,
+            db_bytes: pages.saturating_mul(page_size),
+        })
+    }
+}
+
+fn bucket_label(ts: i64) -> String {
+    DateTime::from_timestamp_millis(ts)
+        .map(|dt| dt.with_timezone(&Local).format("%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+pub fn stats_from_devices(devices: &[DeviceDto]) -> StatsDto {
+    let total = devices.len();
+    let online = devices.iter().filter(|d| d.online).count();
+    let latencies: Vec<f64> = devices
+        .iter()
+        .filter_map(|d| d.latency_ms)
+        .filter(|v| *v > 0.0)
+        .collect();
+    StatsDto {
+        total,
+        online,
+        offline: total - online,
+        online_rate: if total > 0 {
+            online as f64 / total as f64
+        } else {
+            0.0
+        },
+        total_online_ms: devices.iter().map(|d| d.total_online_ms).sum(),
+        sessions: devices.iter().map(|d| d.sessions).sum(),
+        avg_latency_ms: if latencies.is_empty() {
+            0.0
+        } else {
+            latencies.iter().sum::<f64>() / latencies.len() as f64
+        },
+    }
+}
+
+fn map_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventDto> {
+    Ok(EventDto {
+        id: row.get(0)?,
+        ip: row.get(1)?,
+        ts: row.get(2)?,
+        kind: row.get(3)?,
+        latency_ms: row.get(4)?,
+    })
+}
+
+fn ip_to_num(ip: IpAddr) -> i64 {
+    match ip {
+        IpAddr::V4(v4) => u32::from(v4) as i64,
+        IpAddr::V6(_) => i64::MAX,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(online: bool, latency: f64) -> ProbeResult {
+        ProbeResult {
+            ip: "127.0.0.9".parse().unwrap(),
+            online,
+            latency_ms: latency,
+            method: "icmp",
+        }
+    }
+
+    fn temp_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("lan-watch-store-{}-{tag}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        (Store::open(&path).unwrap(), path)
+    }
+
+    fn cleanup(path: &std::path::Path) {
+        let name = path.to_string_lossy();
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{name}-wal"));
+        let _ = std::fs::remove_file(format!("{name}-shm"));
+    }
+
+    #[test]
+    fn sweep_writes_online_then_offline_with_elapsed_time() {
+        let (store, path) = temp_store("transition");
+        store
+            .apply_sweep(&[probe(true, 1.5)], &HashMap::new(), 1, 1_000)
+            .unwrap();
+        let device = &store.list_devices().unwrap()[0];
+        assert!(device.online);
+        assert_eq!(device.sessions, 1);
+
+        store
+            .apply_sweep(&[probe(false, 0.0)], &HashMap::new(), 1, 4_000)
+            .unwrap();
+        let device = &store.list_devices().unwrap()[0];
+        assert!(!device.online);
+        assert_eq!(device.total_online_ms, 3_000);
+        assert_eq!(store.device_events("127.0.0.9", 10).unwrap().len(), 2);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn invalid_latency_is_clamped_to_zero() {
+        let (store, path) = temp_store("latency");
+        store
+            .apply_sweep(&[probe(true, f64::NAN)], &HashMap::new(), 1, 1_000)
+            .unwrap();
+        let device = &store.list_devices().unwrap()[0];
+        assert_eq!(device.latency_ms, Some(0.0));
+        assert_eq!(device.hits, 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn usage_segment_updates_in_place_and_closes_on_offline() {
+        let (store, path) = temp_store("usage");
+        store
+            .apply_sweep(&[probe(true, 1.0)], &HashMap::new(), 1, 1_000)
+            .unwrap();
+        store
+            .apply_sweep(&[probe(true, 1.0)], &HashMap::new(), 1, 2_000)
+            .unwrap();
+        let rows = store.device_usage("127.0.0.9", 10).unwrap();
+        assert_eq!(rows.len(), 1, "长期在线只应保留一个使用区间");
+        assert_eq!(rows[0].start_ts, 1_000);
+        assert_eq!(rows[0].last_seen, 2_000);
+        assert!(rows[0].end_ts.is_none());
+
+        store
+            .apply_sweep(&[probe(false, 0.0)], &HashMap::new(), 1, 5_000)
+            .unwrap();
+        let rows = store.device_usage("127.0.0.9", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].end_ts, Some(5_000));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn usage_segment_splits_on_mac_change() {
+        let (store, path) = temp_store("mac");
+        let ip: IpAddr = "127.0.0.9".parse().unwrap();
+        let mut first = HashMap::new();
+        first.insert(ip, "AA:BB:CC:00:00:01".to_string());
+        store
+            .apply_sweep(&[probe(true, 1.0)], &first, 1, 1_000)
+            .unwrap();
+        let mut second = HashMap::new();
+        second.insert(ip, "AA:BB:CC:00:00:02".to_string());
+        store
+            .apply_sweep(&[probe(true, 1.0)], &second, 1, 2_000)
+            .unwrap();
+        let rows = store.device_usage("127.0.0.9", 10).unwrap();
+        assert_eq!(rows.len(), 2, "MAC 变化应切分使用区间");
+        assert_eq!(rows[0].start_ts, 2_000);
+        assert_eq!(rows[1].end_ts, Some(2_000));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn prune_removes_expired_data_and_keeps_recent() {
+        let (store, path) = temp_store("prune");
+        let now = now_ms();
+        let old = now - 200 * 86_400_000;
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO devices (ip, ip_num, first_seen, last_seen) VALUES ('10.0.0.1', 1, ?1, ?1)",
+                params![old],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO devices (ip, ip_num, first_seen, last_seen) VALUES ('10.0.0.2', 2, ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.1', ?1, 'online')",
+                params![old],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.2', ?1, 'online')",
+                params![now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ip_usage (ip, start_ts, end_ts, last_seen) VALUES ('10.0.0.1', ?1, ?1, ?1)",
+                params![old],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ip_usage (ip, start_ts, end_ts, last_seen) VALUES ('10.0.0.2', ?1, NULL, ?1)",
+                params![now],
+            )
+            .unwrap();
+        }
+        let stats = store.prune(90).unwrap();
+        assert_eq!(stats.events, 1);
+        assert_eq!(stats.usage, 1);
+        assert_eq!(stats.devices, 1);
+        let counts = store.counts().unwrap();
+        assert_eq!(counts.devices, 1);
+        assert_eq!(counts.events, 1);
+        assert_eq!(counts.usage, 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn recent_activity_tracks_offline_and_mac_changes() {
+        let (store, path) = temp_store("activity");
+        let now = now_ms();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.5', ?1, 'offline')",
+                params![now - 10 * 60_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.6', ?1, 'offline')",
+                params![now - 60 * 60_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) VALUES ('10.0.0.5', 'AA', ?1, ?1, ?1)",
+                params![now - 10 * 86_400_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) VALUES ('10.0.0.5', 'BB', ?1, NULL, ?1)",
+                params![now - 60 * 60_000],
+            )
+            .unwrap();
+        }
+        let activity = store.recent_activity(now).unwrap();
+        let recent = activity.get("10.0.0.5").unwrap();
+        assert!(recent.last_offline_ts.is_some());
+        assert!(recent.mac_changed, "48 小时内 MAC 变化应被标记");
+        let old = activity.get("10.0.0.6").unwrap();
+        assert!(old.last_offline_ts.is_some());
+        assert!(!old.mac_changed);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn windowed_event_reads_ignore_old_history() {
+        let (store, path) = temp_store("window");
+        let now = now_ms();
+        let old = now - 200 * 86_400_000;
+        let from = now - 86_400_000;
+        {
+            let conn = store.conn.lock().unwrap();
+            for i in 0..1_000 {
+                conn.execute(
+                    "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.9', ?1, 'online')",
+                    params![old + i],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.9', ?1, 'online')",
+                params![from + 1_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.9', ?1, 'offline')",
+                params![from + 2_000],
+            )
+            .unwrap();
+        }
+        let events = store.raw_events_since(from, 100).unwrap();
+        assert_eq!(events.len(), 2, "窗口读取必须忽略窗口外历史");
+        let baseline = store.baseline_states(from).unwrap();
+        assert_eq!(baseline.get("10.0.0.9"), Some(&true));
+        cleanup(&path);
+    }
+}

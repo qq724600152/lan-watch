@@ -1,0 +1,6 @@
+#!/bin/bash
+# 升级后：仅刷新程序可执行权限；TRIM_PKGETC 配置与 TRIM_PKGVAR 数据库原样保留
+set -u
+APP_DIR="${TRIM_APPDEST:-}"
+[ -n "$APP_DIR" ] && chmod +x "$APP_DIR/lan-watch-x86_64" 2>/dev/null || true
+exit 0

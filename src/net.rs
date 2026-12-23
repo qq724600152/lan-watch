@@ -1,0 +1,404 @@
+use crate::config::Config;
+use futures::StreamExt;
+use if_addrs::IfAddr;
+use ipnet::{IpNet, Ipv4Net};
+use rand::random;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use surge_ping::{Client, Config as PingConfig, PingIdentifier, PingSequence};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+
+#[derive(Debug, Clone)]
+pub struct ProbeResult {
+    pub ip: IpAddr,
+    pub online: bool,
+    pub latency_ms: f64,
+    pub method: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProbeSettings {
+    pub tcp_timeout: Duration,
+    pub icmp_timeout: Duration,
+    pub concurrency: usize,
+    pub ports: Vec<u16>,
+    pub enable_icmp: bool,
+    pub enable_tcp: bool,
+}
+
+impl ProbeSettings {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            tcp_timeout: Duration::from_millis(cfg.tcp_timeout_ms),
+            icmp_timeout: Duration::from_millis(cfg.icmp_timeout_ms),
+            concurrency: cfg.concurrency,
+            ports: cfg.ports.clone(),
+            enable_icmp: cfg.enable_icmp,
+            enable_tcp: cfg.enable_tcp,
+        }
+    }
+}
+
+pub struct Prober {
+    icmp_client: Option<Client>,
+}
+
+impl Prober {
+    pub fn new() -> Self {
+        let icmp_client = match Client::new(&PingConfig::default()) {
+            Ok(client) => {
+                tracing::info!("ICMP 探测已启用（非特权 ICMP socket）");
+                Some(client)
+            }
+            Err(err) => {
+                tracing::warn!("ICMP socket 初始化失败，将仅使用 TCP/ARP 探测: {err}");
+                None
+            }
+        };
+        Self { icmp_client }
+    }
+
+    pub fn icmp_capable(&self) -> bool {
+        self.icmp_client.is_some()
+    }
+
+    pub async fn sweep(&self, targets: &[IpAddr], settings: &ProbeSettings) -> Vec<ProbeResult> {
+        let semaphore = Arc::new(Semaphore::new(settings.concurrency));
+        let mut results = futures::stream::iter(targets.iter().copied())
+            .map(|ip| {
+                let sem = semaphore.clone();
+                async move {
+                    let _permit = sem.acquire().await.ok()?;
+                    Some(self.probe(ip, settings).await)
+                }
+            })
+            .buffer_unordered(settings.concurrency)
+            .collect::<Vec<_>>()
+            .await;
+        results.retain(|r| r.is_some());
+        results.into_iter().flatten().collect()
+    }
+
+    async fn probe(&self, ip: IpAddr, settings: &ProbeSettings) -> ProbeResult {
+        let payload = b"lan-watch::probe::v1";
+        let icmp_future = async {
+            let (client, timeout) = match (&self.icmp_client, settings.enable_icmp) {
+                (Some(client), true) => (client, settings.icmp_timeout),
+                _ => return None,
+            };
+            let mut pinger = client.pinger(ip, PingIdentifier(random::<u16>())).await;
+            pinger.timeout(timeout);
+            let started = Instant::now();
+            match pinger.ping(PingSequence(1), payload).await {
+                Ok((_, rtt)) => Some((rtt.as_secs_f64() * 1000.0, "icmp")),
+                Err(_) => {
+                    let _ = started;
+                    None
+                }
+            }
+        };
+
+        let tcp_future = async {
+            if !settings.enable_tcp || settings.ports.is_empty() {
+                return None;
+            }
+            let probes = settings.ports.iter().map(|port| {
+                let addr = SocketAddr::new(ip, *port);
+                async move {
+                    let started = Instant::now();
+                    match tokio::time::timeout(settings.tcp_timeout, TcpStream::connect(addr)).await
+                    {
+                        Ok(Ok(_stream)) => Some(started.elapsed().as_secs_f64() * 1000.0),
+                        _ => None,
+                    }
+                }
+            });
+            let best = futures::future::join_all(probes)
+                .await
+                .into_iter()
+                .flatten()
+                .fold(f64::INFINITY, f64::min);
+            if best.is_finite() {
+                Some((best, "tcp"))
+            } else {
+                None
+            }
+        };
+
+        let (icmp, tcp) = tokio::join!(icmp_future, tcp_future);
+        match resolve_probe(icmp, tcp) {
+            Some((latency_ms, method)) => ProbeResult {
+                ip,
+                online: true,
+                latency_ms,
+                method,
+            },
+            None => ProbeResult {
+                ip,
+                online: false,
+                latency_ms: 0.0,
+                method: "none",
+            },
+        }
+    }
+}
+
+/// 双通道都成功时固定优先 ICMP：ICMP 是更直接的在线证明，
+/// 避免每轮按微秒级延迟竞速导致 method 在 icmp/tcp 之间反复翻转。
+fn resolve_probe(
+    icmp: Option<(f64, &'static str)>,
+    tcp: Option<(f64, &'static str)>,
+) -> Option<(f64, &'static str)> {
+    match (icmp, tcp) {
+        (Some((a, ma)), Some((b, _mb))) => Some((a.min(b), ma)),
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    }
+}
+
+/// 枚举本机处于 UP 状态的 IPv4 网段（CIDR 格式）。
+pub fn detect_subnets() -> Vec<String> {
+    let mut nets = Vec::new();
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => {
+            for iface in interfaces {
+                if iface.is_loopback() || iface.is_link_local() || !iface.is_oper_up() {
+                    continue;
+                }
+                let IfAddr::V4(v4) = iface.addr else { continue };
+                if v4.netmask == Ipv4Addr::UNSPECIFIED || v4.ip.is_unspecified() {
+                    continue;
+                }
+                let prefix = mask_to_prefix(v4.netmask);
+                if prefix >= 31 {
+                    continue;
+                }
+                if let Ok(net) = Ipv4Net::new(v4.ip, prefix) {
+                    let cidr = net.trunc().to_string();
+                    if !nets.contains(&cidr) {
+                        nets.push(cidr);
+                    }
+                }
+            }
+        }
+        Err(err) => tracing::warn!("枚举本机网卡失败: {err}"),
+    }
+    nets
+}
+
+fn mask_to_prefix(mask: Ipv4Addr) -> u8 {
+    let value = u32::from(mask);
+    if value == 0 {
+        return 0;
+    }
+    (!value).leading_zeros() as u8
+}
+
+/// 判断 IP 是否属于某个 CIDR，用于按网段（域）分组展示。
+/// 展开一个 CIDR 的所有可用 IP，超出上限时截断并返回 truncated=true。
+pub fn cidr_hosts(cidr: &str, max: usize) -> anyhow::Result<(Vec<IpAddr>, bool)> {
+    let net: IpNet = cidr
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("无效网段: {cidr}"))?;
+    let mut hosts = Vec::new();
+    for (index, ip) in net.hosts().enumerate() {
+        if index >= max {
+            return Ok((hosts, true));
+        }
+        hosts.push(ip);
+    }
+    Ok((hosts, false))
+}
+
+pub fn ip_in_cidr(ip: IpAddr, cidr: &str) -> bool {
+    cidr.trim()
+        .parse::<IpNet>()
+        .map(|net| net.contains(&ip))
+        .unwrap_or(false)
+}
+
+/// 将 CIDR 列表展开为待探测 IP。限制总数以避免误配超大网段拖垮进程。
+pub fn expand_targets(subnets: &[String], excluded: &[IpAddr]) -> anyhow::Result<Vec<IpAddr>> {
+    const MAX_TARGETS: usize = 65_536;
+    let excluded: HashSet<IpAddr> = excluded.iter().copied().collect();
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw in subnets {
+        let net: IpNet = raw
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("无效网段: {raw}"))?;
+        for ip in net.hosts() {
+            if excluded.contains(&ip) || !seen.insert(ip) {
+                continue;
+            }
+            targets.push(ip);
+            if targets.len() > MAX_TARGETS {
+                anyhow::bail!(
+                    "扫描目标超过 {} 个，请缩小 subnets 范围（当前配置: {}）",
+                    MAX_TARGETS,
+                    raw
+                );
+            }
+        }
+    }
+    if targets.is_empty() {
+        anyhow::bail!("没有可扫描的 IP，请检查 subnets / exclude_ips 配置");
+    }
+    Ok(targets)
+}
+
+/// 解析系统 ARP 缓存，返回 IP -> MAC 映射。跨平台，无需管理员权限。
+pub async fn read_arp_cache() -> HashMap<IpAddr, String> {
+    tokio::task::spawn_blocking(|| {
+        let output = Command::new("arp").arg("-a").output();
+        let mut map = HashMap::new();
+        let Ok(output) = output else { return map };
+        if !output.status.success() {
+            return map;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let ip = line.split_whitespace().find_map(|token| {
+                let t = token.trim_matches(|c: char| c == '(' || c == ')');
+                t.parse::<IpAddr>().ok()
+            });
+            let Some(ip) = ip else { continue };
+            let mac = line.split_whitespace().find_map(looks_like_mac);
+            if let Some(mac) = mac {
+                map.insert(ip, mac);
+            }
+        }
+        map
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn looks_like_mac(token: &str) -> Option<String> {
+    let hex_digits = |s: &str| s.chars().all(|c| c.is_ascii_hexdigit());
+    let normalized = if token.contains('-') {
+        let parts: Vec<&str> = token.split('-').collect();
+        if parts.len() != 6 || !parts.iter().all(|p| p.len() == 2 && hex_digits(p)) {
+            return None;
+        }
+        parts.join(":")
+    } else if token.contains(':') {
+        let parts: Vec<&str> = token.split(':').collect();
+        if parts.len() != 6
+            || !parts
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 2 && hex_digits(p))
+        {
+            return None;
+        }
+        parts
+            .iter()
+            .map(|p| format!("{:0>2}", p))
+            .collect::<Vec<_>>()
+            .join(":")
+    } else {
+        return None;
+    };
+    Some(normalized.to_uppercase())
+}
+
+/// 反向 DNS 查询（阻塞操作放进线程池），失败返回 None。
+pub async fn reverse_hostname(ip: IpAddr) -> Option<String> {
+    let result = tokio::time::timeout(Duration::from_millis(800), async {
+        tokio::task::spawn_blocking(move || {
+            let name = dns_lookup::lookup_addr(&ip).ok()?;
+            if name.is_empty() || name == ip.to_string() {
+                None
+            } else {
+                Some(name)
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    })
+    .await;
+    result.ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_probe_always_prefers_icmp_regardless_of_latency() {
+        // TCP 更快时仍固定取 ICMP，避免 method 在蓝/绿之间反复翻转
+        assert_eq!(
+            resolve_probe(Some((12.0, "icmp")), Some((1.0, "tcp"))),
+            Some((1.0, "icmp"))
+        );
+        assert_eq!(
+            resolve_probe(Some((1.0, "icmp")), Some((12.0, "tcp"))),
+            Some((1.0, "icmp"))
+        );
+        assert_eq!(resolve_probe(None, Some((5.0, "tcp"))), Some((5.0, "tcp")));
+        assert_eq!(
+            resolve_probe(Some((5.0, "icmp")), None),
+            Some((5.0, "icmp"))
+        );
+        assert_eq!(resolve_probe(None, None), None);
+    }
+
+    #[test]
+    fn mask_to_prefix_covers_common_masks() {
+        assert_eq!(mask_to_prefix(Ipv4Addr::new(255, 255, 255, 0)), 24);
+        assert_eq!(mask_to_prefix(Ipv4Addr::new(255, 255, 255, 252)), 30);
+        assert_eq!(mask_to_prefix(Ipv4Addr::new(255, 255, 254, 0)), 23);
+        assert_eq!(mask_to_prefix(Ipv4Addr::UNSPECIFIED), 0);
+    }
+
+    #[test]
+    fn mac_parser_normalizes_windows_and_unix_formats() {
+        assert_eq!(
+            looks_like_mac("00-1B-44-11-3A-B7"),
+            Some("00:1B:44:11:3A:B7".into())
+        );
+        assert_eq!(
+            looks_like_mac("0:1b:44:11:3a:b7"),
+            Some("00:1B:44:11:3A:B7".into())
+        );
+        assert_eq!(looks_like_mac("00:11:22"), None);
+        assert_eq!(looks_like_mac("dynamic"), None);
+    }
+
+    #[test]
+    fn expand_targets_honors_exclusions() {
+        let subnets = vec!["127.0.0.0/30".to_string()];
+        let excluded: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap()];
+        let targets = expand_targets(&subnets, &excluded).unwrap();
+        assert_eq!(targets, vec!["127.0.0.2".parse::<IpAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn cidr_hosts_caps_grid_slots() {
+        let (ips, truncated) = cidr_hosts("127.0.0.0/29", 2).unwrap();
+        assert_eq!(
+            ips,
+            vec![
+                "127.0.0.1".parse::<IpAddr>().unwrap(),
+                "127.0.0.2".parse().unwrap()
+            ]
+        );
+        assert!(truncated);
+        let (ips, truncated) = cidr_hosts("127.0.0.0/30", 8).unwrap();
+        assert_eq!(ips.len(), 2);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn expand_targets_rejects_invalid_cidr() {
+        assert!(expand_targets(&["not-a-subnet".into()], &[]).is_err());
+    }
+}

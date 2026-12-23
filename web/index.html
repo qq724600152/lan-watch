@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LAN Watch · 局域网在线状态监控</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/echarts.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">LW</div>
+        <div>
+          <h1>LAN Watch</h1>
+          <p>局域网 IP 在线状态统计与趋势分析</p>
+        </div>
+      </div>
+      <div class="topbar-right">
+        <label class="domain-picker">显示域
+          <select id="domain-select" class="domain-select"><option value="all">全部域</option></select>
+        </label>
+        <div class="live-chip" id="live-chip"><span class="dot"></span><span id="live-text">连接中…</span></div>
+        <div class="meta-text">上次更新 <b id="last-update">--:--:--</b></div>
+        <button class="btn" id="btn-scan">立即扫描</button>
+        <button class="btn btn-primary" id="btn-config">参数设置</button>
+      </div>
+    </header>
+
+    <section class="kpis">
+      <div class="kpi"><div class="kpi-label">在线设备</div><div class="kpi-value green" id="kpi-online">0</div><div class="kpi-sub" id="kpi-online-sub">--</div></div>
+      <div class="kpi"><div class="kpi-label">已发现设备</div><div class="kpi-value" id="kpi-total">0</div><div class="kpi-sub">扫描目标 <span id="kpi-targets">0</span> 个 IP</div></div>
+      <div class="kpi"><div class="kpi-label">当前在线率</div><div class="kpi-value cyan" id="kpi-rate">0%</div><div class="kpi-sub">基于本轮探测结果</div></div>
+      <div class="kpi"><div class="kpi-label">累计在线时长</div><div class="kpi-value violet" id="kpi-uptime">0h</div><div class="kpi-sub">全部设备合计</div></div>
+      <div class="kpi"><div class="kpi-label">扫描耗时 / 周期</div><div class="kpi-value amber" id="kpi-duration">0ms</div><div class="kpi-sub">第 <span id="kpi-cycle">0</span> 轮 · <span id="kpi-interval">0</span>s 间隔</div></div>
+    </section>
+
+    <section class="card grid-card">
+      <div class="card-head grid-head">
+        <div>
+          <h2>IP 网格总览 · 实时状态</h2>
+          <span class="hint">每格 = 网段内一个 IP，三条竖条独立显示：① 状态 绿=在线 / 红=离线 / 灰=未发现　② 方式 青绿=ICMP / 蓝=TCP　③ 近期 橙=刚离线 30 分钟内 / 白=48 小时内 MAC/设备变化；悬浮看详情，点击看历史</span>
+        </div>
+        <div class="filters">
+          <select id="grid-cols" title="每行格子数">
+            <option value="16">16 列</option>
+            <option value="24" selected>24 列</option>
+            <option value="32">32 列</option>
+            <option value="0">自适应</option>
+          </select>
+          <select id="grid-filter" title="高亮筛选">
+            <option value="all">全部 IP</option>
+            <option value="online">高亮在线</option>
+            <option value="offline">高亮离线</option>
+            <option value="discovered">高亮已发现</option>
+          </select>
+          <label class="inline-check"><input type="checkbox" id="grid-labels" checked> 显示 IP 末位</label>
+        </div>
+      </div>
+      <div class="grid-meta" id="grid-meta"></div>
+      <div class="ip-grid" id="ip-grid"></div>
+    </section>
+
+    <section class="grid-charts">
+      <div class="card">
+        <div class="card-head"><h2>在线状态分布</h2><span class="hint">实时</span></div>
+        <div class="chart" id="chart-status"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>累计在线时长 TOP 10</h2><span class="hint">点击柱子查看详情</span></div>
+        <div class="chart" id="chart-uptime"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>在线数量趋势</h2><span class="hint" id="trend-range">近 24 小时</span></div>
+        <div class="chart" id="chart-trend"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>状态变更记录</h2><span class="hint">最近 200 条</span></div>
+        <div class="event-feed" id="event-feed"><div class="empty">等待状态变更事件…</div></div>
+      </div>
+    </section>
+
+    <section class="card occupancy-card">
+      <div class="card-head occ-head">
+        <div>
+          <h2>坐席占用图 · IP 点阵四象图</h2>
+          <span class="hint">横轴 = 所选时段在线率，上排 = 当前在线，下排 = 当前离线；悬浮看详情，点击看历史</span>
+        </div>
+        <div class="filters">
+          <select id="occ-range" title="时间范围">
+            <option value="30">近 30 分钟</option>
+            <option value="60">近 1 小时</option>
+            <option value="360">近 6 小时</option>
+            <option value="1440" selected>近 24 小时</option>
+            <option value="10080">近 7 天</option>
+          </select>
+          <select id="occ-bucket" title="时间粒度">
+            <option value="300">5 分钟</option>
+            <option value="900">15 分钟</option>
+            <option value="1800" selected>30 分钟</option>
+            <option value="3600">1 小时</option>
+          </select>
+          <button class="btn" id="occ-refresh">刷新</button>
+        </div>
+      </div>
+      <div class="occ-chips" id="occ-chips">
+        <button class="occ-chip active" data-filter="all">全部</button>
+        <button class="occ-chip" data-filter="online">当前在线</button>
+        <button class="occ-chip" data-filter="offline">当前离线</button>
+        <button class="occ-chip" data-filter="long_online">长期在线</button>
+        <button class="occ-chip" data-filter="abnormal">异常掉线</button>
+        <button class="occ-chip" data-filter="occasional">偶发在线</button>
+        <button class="occ-chip" data-filter="long_offline">长期离线</button>
+      </div>
+      <div class="occ-summary" id="occ-summary"></div>
+      <div class="chart occ-chart" id="chart-occupancy"></div>
+      <div class="occ-foot">
+        <span>右上长期在线 · 左上偶发在线 · 右下异常掉线 · 左下长期离线（分界：在线率 80%）</span>
+        <span id="occ-domain-label">域：全部域</span>
+      </div>
+    </section>
+
+    <section class="card table-card">
+      <div class="card-head table-head">
+        <div><h2>设备清单</h2><span class="hint">默认折叠，点击「展开清单」查看；点击任意行查看该 IP 的历史在线时间线</span></div>
+        <div class="filters">
+          <input id="search" type="search" placeholder="搜索 IP / MAC / 主机名" autocomplete="off">
+          <select id="filter-status"><option value="all">全部状态</option><option value="online">仅在线</option><option value="offline">仅离线</option></select>
+          <span class="count-chip" id="device-count">0 条</span>
+          <button class="btn" id="btn-device-list" aria-expanded="false" aria-controls="device-list-body">展开清单</button>
+        </div>
+      </div>
+      <div class="table-wrap" id="device-list-body" hidden>
+        <table>
+          <thead><tr>
+            <th>IP 地址</th><th>MAC 地址</th><th>主机名</th><th>状态</th>
+            <th>延迟</th><th>探测方式</th><th>累计在线</th><th>可用率</th><th>上线次数</th><th>最近探测</th>
+          </tr></thead>
+          <tbody id="device-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>LAN Watch · 本地运行，数据保存在 <code id="db-path">data/lan-watch.db</code></span>
+      <span id="maintenance-info">数据维护：--</span>
+      <span id="subnet-info">网段：--</span>
+    </footer>
+  </div>
+
+  <div class="overlay" id="config-overlay" hidden>
+    <div class="drawer">
+      <div class="drawer-head"><h2>监控参数</h2><button class="icon-btn" data-close="config-overlay">✕</button></div>
+      <p class="drawer-desc">修改后点击保存，新参数在下一轮扫描立即生效并写入 <code>config.toml</code>；修改「历史保留天数」会立即执行一次数据清理。首次使用请手动填写扫描网段。</p>
+      <p class="drawer-desc" id="detected-subnets"></p>
+      <form id="config-form">
+        <label>扫描网段（CIDR，逗号分隔；留空则不扫描）<input type="text" name="subnets" placeholder="192.168.1.0/24, 10.10.10.0/24"></label>
+        <label>排除 IP（逗号分隔）<input type="text" name="exclude_ips" placeholder="192.168.1.1, 192.168.1.2"></label>
+        <label>扫描间隔（秒）<input type="number" name="scan_interval_secs" min="1" max="86400"></label>
+        <div class="form-row">
+          <label>TCP 超时（ms）<input type="number" name="tcp_timeout_ms" min="20" max="10000"></label>
+          <label>ICMP 超时（ms）<input type="number" name="icmp_timeout_ms" min="20" max="10000"></label>
+        </div>
+        <label>并发探测数<input type="number" name="concurrency" min="1" max="4096"></label>
+        <label>离线判定阈值（连续失败轮数）<input type="number" name="offline_threshold" min="1" max="60"></label>
+        <label>TCP 探测端口（逗号分隔）<input type="text" name="ports" placeholder="80,443,445,22"></label>
+        <div class="form-row">
+          <label><input type="checkbox" name="enable_icmp"> 启用 ICMP 探测</label>
+          <label><input type="checkbox" name="enable_tcp"> 启用 TCP 探测</label>
+        </div>
+        <div class="form-row">
+          <label><input type="checkbox" name="enable_arp"> 启用 ARP 补全 MAC</label>
+          <label>趋势时长（小时）<input type="number" name="trend_hours" min="1" max="720"></label>
+        </div>
+        <label>历史保留天数<input type="number" name="history_retention_days" min="1" max="3650"></label>
+        <div class="drawer-actions">
+          <button type="button" class="btn" data-close="config-overlay">取消</button>
+          <button type="submit" class="btn btn-primary">保存并生效</button>
+        </div>
+      </form>
+      <p class="form-msg" id="config-msg"></p>
+    </div>
+  </div>
+
+  <div class="overlay" id="detail-overlay" hidden>
+    <div class="modal">
+      <div class="drawer-head">
+        <div><h2 id="detail-title">IP 详情</h2><span class="hint" id="detail-sub"></span></div>
+        <button class="icon-btn" data-close="detail-overlay">✕</button>
+      </div>
+      <div class="detail-stats" id="detail-stats"></div>
+      <div class="detail-chart" id="chart-device"></div>
+      <h3>MAC / 使用时间区间</h3>
+      <div class="detail-history" id="detail-usage"><div class="empty">加载中…</div></div>
+      <h3>状态变更历史</h3>
+      <div class="detail-history" id="detail-history"></div>
+    </div>
+  </div>
+
+  <div class="grid-tooltip" id="grid-tooltip" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

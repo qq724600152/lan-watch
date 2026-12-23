@@ -1,0 +1,29 @@
+#!/bin/bash
+# 安装后：预建配置目录与数据目录，确保程序目录保持只读
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+APP_DIR="${TRIM_APPDEST:-$PWD}"
+PKG_VAR="${TRIM_PKGVAR:-$PWD}"
+PKG_ETC="${TRIM_PKGETC:-$PKG_VAR/etc}"
+PKG_TMP="${TRIM_PKGTMP:-$PKG_VAR/tmp}"
+PORT="${TRIM_SERVICE_PORT:-8787}"
+CFG="$PKG_ETC/config.toml"
+DATA_DIR="$PKG_VAR/data"
+TPL="$APP_DIR/config.toml"
+
+mkdir -p "$PKG_ETC" "$DATA_DIR" "$PKG_TMP"
+chmod +x "$APP_DIR/lan-watch-x86_64" 2>/dev/null || true
+
+if [ ! -f "$CFG" ]; then
+    if [ -f "$TPL" ]; then
+        cp "$TPL" "$CFG"
+        sed -i \
+            -e 's|^listen[[:space:]]*=.*|listen = "0.0.0.0"|' \
+            -e "s|^port[[:space:]]*=.*|port = ${PORT}|" \
+            -e "s|^data_dir[[:space:]]*=.*|data_dir = \"${DATA_DIR}\"|" \
+            "$CFG"
+    else
+        printf 'listen = "0.0.0.0"\nport = %s\ndata_dir = "%s"\nsubnets = []\n' "$PORT" "$DATA_DIR" > "$CFG"
+    fi
+fi
+exit 0

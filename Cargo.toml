@@ -1,0 +1,25 @@
+[package]
+name = "lan-watch"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", features = ["ws"] }
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+dns-lookup = "4.0.2"
+futures = "0.3.34"
+if-addrs = "0.16.0"
+include_dir = "0.7.4"
+ipnet = "2.12.3"
+rand = "0.10.5"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+surge-ping = "0.9.1"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+toml = "1.2.3"
+tower-http = { version = "0.7.1", features = ["cors"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

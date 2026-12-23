@@ -1,0 +1,180 @@
+#!/bin/bash
+# LAN Watch · 飞牛 fnOS 生命周期主脚本（start / stop / status）
+# 程序与数据分离：
+#   TRIM_APPDEST -> 程序二进制与只读默认配置模板（升级整体替换）
+#   TRIM_PKGETC  -> config.toml（持久配置，升级保留，Web 端原地写回）
+#   TRIM_PKGVAR  -> data/lan-watch.db、lan-watch.log、lan-watch.pid（持久数据）
+#   TRIM_PKGTMP  -> 临时目录
+set -u
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+APP_DIR="${TRIM_APPDEST:-$PWD}"
+PKG_VAR="${TRIM_PKGVAR:-$PWD}"
+PKG_ETC="${TRIM_PKGETC:-$PKG_VAR/etc}"
+PKG_TMP="${TRIM_PKGTMP:-$PKG_VAR/tmp}"
+BIN="$APP_DIR/lan-watch-x86_64"
+TPL="$APP_DIR/config.toml"
+CFG="$PKG_ETC/config.toml"
+DATA_DIR="$PKG_VAR/data"
+LOG_FILE="$PKG_VAR/lan-watch.log"
+PID_FILE="$PKG_VAR/lan-watch.pid"
+PORT="${TRIM_SERVICE_PORT:-8787}"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null || true
+}
+
+fail_msg() {
+    log_msg "ERROR: $1"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "LAN Watch 启动失败：$1（详见 ${LOG_FILE}）" > "${TRIM_TEMP_LOGFILE}"
+    fi
+}
+
+ensure_layout() {
+    mkdir -p "${PKG_ETC}" "${DATA_DIR}" "${PKG_TMP}" || { fail_msg "无法创建配置/数据目录"; return 1; }
+    if [ ! -f "${CFG}" ]; then
+        if [ -f "${TPL}" ]; then
+            cp "${TPL}" "${CFG}" || { fail_msg "无法复制默认配置模板"; return 1; }
+            # 飞牛环境默认允许 NAS 局域网访问；用户可在 Web 或 config.toml 改回 127.0.0.1
+            sed -i \
+                -e 's|^listen[[:space:]]*=.*|listen = "0.0.0.0"|' \
+                -e "s|^port[[:space:]]*=.*|port = ${PORT}|" \
+                -e "s|^data_dir[[:space:]]*=.*|data_dir = \"${DATA_DIR}\"|" \
+                "${CFG}" || { fail_msg "无法写入初始配置"; return 1; }
+        else
+            cat > "${CFG}" <<EOF
+# LAN Watch · 飞牛 NAS 配置（升级保留）
+listen = "0.0.0.0"
+port = ${PORT}
+data_dir = "${DATA_DIR}"
+log_level = "info"
+subnets = []
+exclude_ips = []
+scan_interval_secs = 10
+tcp_timeout_ms = 350
+icmp_timeout_ms = 700
+concurrency = 128
+ports = [80, 443, 445, 22, 8080, 3389]
+enable_icmp = true
+enable_tcp = true
+enable_arp = true
+offline_threshold = 2
+history_retention_days = 90
+arp_refresh_every = 3
+trend_hours = 24
+EOF
+        fi
+        log_msg "已初始化配置 ${CFG}（数据库目录 ${DATA_DIR}）"
+    fi
+    return 0
+}
+
+is_running_pid() {
+    local pid="${1:-}"
+    case "${pid}" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "${pid}" 2>/dev/null || return 1
+    # 防止陈旧 PID 与 PID 复用误判：核对 /proc 命令行
+    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q "lan-watch-x86_64" || return 1
+    return 0
+}
+
+status() {
+    if [ -f "${PID_FILE}" ]; then
+        local pid
+        pid=$(tr -d '[:space:]' < "${PID_FILE}")
+        if is_running_pid "${pid}"; then
+            return 0
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    return 1
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+    if [ ! -f "${BIN}" ]; then
+        fail_msg "缺少程序文件 ${BIN}"
+        return 1
+    fi
+    ensure_layout || return 1
+    chmod +x "${BIN}" 2>/dev/null || true
+
+    log_msg "Starting lan-watch (port=${PORT}, config=${CFG}, data=${DATA_DIR}) ..."
+    nohup "${BIN}" --config "${CFG}" --data-dir "${DATA_DIR}" --port "${PORT}" \
+        >> "${LOG_FILE}" 2>&1 < /dev/null &
+    local pid=$!
+    printf "%s" "${pid}" > "${PID_FILE}"
+
+    sleep 1
+    if ! is_running_pid "${pid}"; then
+        rm -f "${PID_FILE}"
+        fail_msg "进程启动后立即退出，请查看 ${LOG_FILE}（常见原因：端口占用或配置错误）"
+        return 1
+    fi
+
+    # 就绪探测：最多等待 20 秒
+    local i
+    for i in $(seq 1 20); do
+        if ! is_running_pid "${pid}"; then
+            rm -f "${PID_FILE}"
+            fail_msg "进程在就绪探测期间退出，请查看 ${LOG_FILE}"
+            return 1
+        fi
+        if command -v curl >/dev/null 2>&1; then
+            if curl -fsS -o /dev/null --max-time 1 "http://127.0.0.1:${PORT}/"; then
+                log_msg "Started, pid=${pid}, Web=http://127.0.0.1:${PORT}/"
+                return 0
+            fi
+        else
+            log_msg "Started, pid=${pid}（无 curl，跳过 HTTP 就绪探测）"
+            return 0
+        fi
+        sleep 1
+    done
+
+    fail_msg "20 秒内未能通过 HTTP 就绪探测（http://127.0.0.1:${PORT}/）"
+    return 1
+}
+
+stop_process() {
+    log_msg "Stopping lan-watch ..."
+    if [ -f "${PID_FILE}" ]; then
+        local pid
+        pid=$(tr -d '[:space:]' < "${PID_FILE}")
+        if is_running_pid "${pid}"; then
+            kill -TERM "${pid}" 2>/dev/null || true
+            local count=0
+            while is_running_pid "${pid}" && [ "${count}" -lt 10 ]; do
+                sleep 1
+                count=$((count + 1))
+            done
+            if is_running_pid "${pid}"; then
+                kill -KILL "${pid}" 2>/dev/null || true
+                sleep 1
+            fi
+            log_msg "Stopped pid=${pid}"
+        fi
+        rm -f "${PID_FILE}"
+    fi
+    return 0
+}
+
+case "${1:-}" in
+    start)
+        start_process
+        ;;
+    stop)
+        stop_process
+        ;;
+    status)
+        if status; then exit 0; else exit 3; fi
+        ;;
+    *)
+        exit 1
+        ;;
+esac

@@ -1,0 +1,101 @@
+mod api;
+mod config;
+mod monitor;
+mod net;
+mod store;
+
+use api::AppState;
+use clap::Parser;
+use config::{Cli, Config};
+use monitor::Monitor;
+use std::fs;
+use std::sync::Arc;
+use store::Store;
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, RwLock, broadcast, mpsc};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let mut cfg = Config::load_or_create(&cli.config)?;
+    cfg.apply_cli(&cli);
+    cfg.validate()?;
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&cfg.log_level)),
+        )
+        .with_target(false)
+        .init();
+
+    fs::create_dir_all(&cfg.data_dir)?;
+    let db_path = cfg.data_dir.join("lan-watch.db");
+    tracing::info!("数据库: {}", db_path.display());
+
+    let store = Arc::new(Store::open(&db_path)?);
+    let runtime_config = Arc::new(RwLock::new(cfg.clone()));
+    let (tx, _) = broadcast::channel(128);
+    let shutdown = Arc::new(Notify::new());
+    let (trigger_tx, trigger_rx) = mpsc::unbounded_channel();
+
+    let monitor = Arc::new(Monitor::new(
+        store,
+        runtime_config,
+        tx,
+        shutdown.clone(),
+        trigger_tx,
+    ));
+    let monitor_task = {
+        let monitor = monitor.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            if let Err(err) = monitor.run(trigger_rx).await {
+                tracing::error!("监控循环异常退出: {err:#}");
+                shutdown.notify_waiters();
+            }
+        })
+    };
+
+    let state = AppState {
+        monitor,
+        config_path: Arc::new(cli.config.clone()),
+    };
+    let app = api::router(state);
+    let bind_addr = cfg.bind_addr()?;
+    let listener = TcpListener::bind(bind_addr).await?;
+    if cfg.is_public_listen() {
+        tracing::warn!(
+            "安全提醒：listen={} 会监听所有网卡，局域网内任何人都能访问看板，且接口无鉴权（可改配置、触发扫描）；如非必要请改回 127.0.0.1，或用防火墙限制来源 IP",
+            cfg.listen
+        );
+    }
+    tracing::info!("Web 界面已启动: http://{}", cfg.display_addr()?);
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(shutdown.clone()))
+        .await?;
+
+    monitor_task.abort();
+    tracing::info!("服务已退出");
+    Ok(())
+}
+
+async fn shutdown_signal(shutdown: Arc<Notify>) {
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => stream.recv().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => tracing::info!("收到 Ctrl+C，正在关闭…"),
+        _ = terminate => tracing::info!("收到终止信号，正在关闭…"),
+        _ = shutdown.notified() => tracing::info!("监控循环请求关闭…"),
+    }
+    shutdown.notify_waiters();
+}
