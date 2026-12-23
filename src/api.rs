@@ -1,11 +1,13 @@
+use crate::auth::{self, Auth, AuthError, AuthStatus};
 use crate::config::{Config, ConfigPatch};
 use crate::monitor::{Monitor, Snapshot, WsMessage};
 use crate::store::{EventDto, now_ms};
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
-use axum::http::{StatusCode, header};
+use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,7 +18,14 @@ use tokio::sync::broadcast::error::RecvError;
 #[derive(Clone)]
 pub struct AppState {
     pub monitor: Arc<Monitor>,
+    pub auth: Arc<Auth>,
     pub config_path: Arc<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Credentials {
+    pub username: String,
+    pub password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +80,12 @@ fn bad_request(message: impl Into<String>) -> ApiError {
 }
 
 pub fn router(state: AppState) -> Router {
+    let public_api = Router::new()
+        .route("/auth/me", get(auth_me))
+        .route("/setup", post(setup))
+        .route("/login", post(login))
+        .route("/logout", post(logout));
+
     let api = Router::new()
         .route("/snapshot", get(snapshot))
         .route("/devices", get(devices))
@@ -81,14 +96,132 @@ pub fn router(state: AppState) -> Router {
         .route("/scan", get(trigger_scan))
         .route("/occupancy", get(occupancy));
 
+    let guarded = Router::new()
+        .nest("/api", public_api.merge(api))
+        .route("/ws", get(ws_handler))
+        .layer(from_fn_with_state(state.clone(), auth_and_csrf_guard));
+
     Router::new()
         .route("/", get(index))
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
         .route("/echarts.min.js", get(echarts_js))
-        .nest("/api", api)
-        .route("/ws", get(ws_handler))
+        .merge(guarded)
         .with_state(state)
+}
+
+fn auth_error(err: AuthError) -> ApiError {
+    match err {
+        AuthError::Invalid(msg) => bad_request(msg),
+        AuthError::Unauthorized(msg) => ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: msg,
+        },
+        AuthError::Internal(err) => ApiError::from(err),
+    }
+}
+
+fn csrf_ok(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && site == "cross-site"
+    {
+        return false;
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+    {
+        let origin_host = origin
+            .split("://")
+            .nth(1)
+            .unwrap_or("")
+            .split('/')
+            .next()
+            .unwrap_or("");
+        if !origin_host.eq_ignore_ascii_case(host) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 除静态页面与认证入口外，所有 API 与 WebSocket 均需有效会话 Cookie；
+/// 对写操作及触发扫描的 GET 做同源校验，防止跨站请求伪造。
+async fn auth_and_csrf_guard(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let path = request.uri().path();
+    let method = request.method();
+    let public = matches!(path, "/api/auth/me" | "/api/setup" | "/api/login");
+    if !public
+        && state
+            .auth
+            .authenticate(request.headers())
+            .map_err(ApiError::from)?
+            .is_none()
+    {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            message: "未登录或会话已过期".into(),
+        });
+    }
+    if ((*method != Method::GET && *method != Method::HEAD && *method != Method::OPTIONS)
+        || path == "/api/scan")
+        && !csrf_ok(request.headers())
+    {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: "跨站请求被拒绝".into(),
+        });
+    }
+    Ok(next.run(request).await)
+}
+
+async fn auth_me(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<AuthStatus>> {
+    Ok(Json(state.auth.status(&headers).map_err(ApiError::from)?))
+}
+
+async fn setup(
+    State(state): State<AppState>,
+    Json(body): Json<Credentials>,
+) -> ApiResult<(StatusCode, [(header::HeaderName, String); 1], Json<Value>)> {
+    let session = state
+        .auth
+        .setup(&body.username, &body.password)
+        .map_err(auth_error)?;
+    Ok((
+        StatusCode::CREATED,
+        [(header::SET_COOKIE, auth::cookie_header(&session))],
+        Json(json!({ "ok": true, "username": body.username.trim() })),
+    ))
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Json(body): Json<Credentials>,
+) -> ApiResult<([(header::HeaderName, String); 1], Json<Value>)> {
+    let session = state
+        .auth
+        .login(&body.username, &body.password)
+        .map_err(auth_error)?;
+    Ok((
+        [(header::SET_COOKIE, auth::cookie_header(&session))],
+        Json(json!({ "ok": true, "username": body.username.trim() })),
+    ))
+}
+
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<([(header::HeaderName, String); 1], Json<Value>)> {
+    if let Some(token) = auth::cookie_token(&headers) {
+        state.auth.logout(&token).map_err(ApiError::from)?;
+    }
+    Ok((
+        [(header::SET_COOKIE, auth::clear_cookie_header())],
+        Json(json!({ "ok": true })),
+    ))
 }
 
 async fn index() -> Response {

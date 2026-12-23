@@ -14,6 +14,11 @@
   let currentDomain = 'all';
   let occupancy = null;
   let occupancyLoading = false;
+  let appStarted = false;
+  let authRequired = false;
+  let pollTimer = null;
+  let occTimer = null;
+  const nativeFetch = window.fetch.bind(window);
   const charts = {};
 
   const axisStyle = {
@@ -441,8 +446,14 @@
     };
     socket.onclose = () => {
       $('live-chip').classList.add('offline');
-      $('live-text').textContent = '重连中…';
+      $('live-text').textContent = authRequired ? '登录已失效' : '重连中…';
       clearTimeout(reconnectTimer);
+      if (authRequired) return;
+      // WebSocket 握手失败（如 401 会话过期）时核对登录态，避免无意义重连
+      nativeFetch('/api/auth/me', { credentials: 'same-origin' })
+        .then((res) => res.json())
+        .then((data) => { if (data.needs_setup || !data.authenticated) showAuth(data); })
+        .catch(() => {});
       reconnectTimer = setTimeout(connectWebSocket, 3000);
     };
     socket.onerror = () => socket.close();
@@ -808,26 +819,141 @@
     });
     document.querySelectorAll('.overlay').forEach((overlay) => {
       overlay.addEventListener('click', (event) => {
-        if (event.target === overlay) {
+        if (event.target === overlay && overlay.id !== 'auth-overlay') {
           overlay.hidden = true;
           if (overlay.id === 'detail-overlay') selectedIp = null;
         }
       });
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !authRequired) {
         document.querySelectorAll('.overlay').forEach((overlay) => { overlay.hidden = true; });
         selectedIp = null;
       }
     });
   }
 
-  initCharts();
-  bindEvents();
-  fetchSnapshot().then(fetchOccupancy);
-  connectWebSocket();
-  setInterval(() => {
-    if (!socket || socket.readyState !== WebSocket.OPEN) fetchSnapshot();
-  }, 5000);
-  setInterval(fetchOccupancy, 60_000);
+  function showAuth(status) {
+    authRequired = true;
+    clearTimeout(reconnectTimer);
+    clearInterval(pollTimer);
+    clearInterval(occTimer);
+    if (socket) {
+      const old = socket;
+      socket = null;
+      old.close();
+    }
+    $('auth-overlay').hidden = false;
+    $('auth-user').hidden = true;
+    $('btn-logout').hidden = true;
+    $('setup-panel').hidden = !status.needs_setup;
+    $('login-panel').hidden = !!status.needs_setup;
+    $('setup-error').textContent = '';
+    $('login-error').textContent = '';
+    $('setup-error').classList.remove('error');
+    $('login-error').classList.remove('error');
+    if (status.needs_setup) $('setup-user').focus();
+    else $('login-user').focus();
+  }
+
+  function startApp(username) {
+    authRequired = false;
+    $('auth-overlay').hidden = true;
+    $('auth-user').hidden = false;
+    $('auth-user').textContent = username || '管理员';
+    $('btn-logout').hidden = false;
+    if (!appStarted) {
+      appStarted = true;
+      initCharts();
+      bindEvents();
+    }
+    fetchSnapshot().then(fetchOccupancy);
+    connectWebSocket();
+    clearInterval(pollTimer);
+    clearInterval(occTimer);
+    pollTimer = setInterval(() => {
+      if (!socket || socket.readyState !== WebSocket.OPEN) fetchSnapshot();
+    }, 5000);
+    occTimer = setInterval(fetchOccupancy, 60_000);
+  }
+
+  async function postAuth(path, body) {
+    const res = await nativeFetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
+    return { ok: res.ok, data };
+  }
+
+  function bindAuthEvents() {
+    $('setup-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const err = $('setup-error');
+      const username = $('setup-user').value.trim();
+      const password = $('setup-pass').value;
+      err.classList.add('error');
+      if (password !== $('setup-pass2').value) {
+        err.textContent = '两次输入的密码不一致';
+        return;
+      }
+      const result = await postAuth('/api/setup', { username, password });
+      if (!result.ok) {
+        err.textContent = result.data.error || '创建失败，请检查账号和密码要求';
+        return;
+      }
+      $('setup-pass').value = '';
+      $('setup-pass2').value = '';
+      err.textContent = '';
+      err.classList.remove('error');
+      startApp(result.data.username);
+    });
+    $('login-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const err = $('login-error');
+      err.classList.add('error');
+      const result = await postAuth('/api/login', {
+        username: $('login-user').value.trim(),
+        password: $('login-pass').value,
+      });
+      if (!result.ok) {
+        err.textContent = result.data.error || '登录失败';
+        return;
+      }
+      $('login-pass').value = '';
+      err.textContent = '';
+      err.classList.remove('error');
+      startApp(result.data.username);
+    });
+    $('btn-logout').addEventListener('click', async () => {
+      await postAuth('/api/logout', {});
+      location.reload();
+    });
+  }
+
+  // 统一拦截未认证响应；登录/引导接口自身的错误由表单展示。
+  window.fetch = async (input, init) => {
+    const res = await nativeFetch(input, init);
+    const url = String(input);
+    if (res.status === 401 && url.startsWith('/api/')
+      && !['/api/auth/me', '/api/setup', '/api/login', '/api/logout'].includes(url.split('?')[0])) {
+      showAuth({ needs_setup: false });
+    }
+    return res;
+  };
+
+  bindAuthEvents();
+  nativeFetch('/api/auth/me', { credentials: 'same-origin' })
+    .then((res) => res.json())
+    .then((status) => {
+      if (status.needs_setup || !status.authenticated) showAuth(status);
+      else startApp(status.username);
+    })
+    .catch((err) => {
+      console.error('检查登录状态失败:', err);
+      showAuth({ needs_setup: false });
+    });
 })();

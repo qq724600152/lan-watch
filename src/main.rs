@@ -1,10 +1,12 @@
 mod api;
+mod auth;
 mod config;
 mod monitor;
 mod net;
 mod store;
 
 use api::AppState;
+use auth::Auth;
 use clap::Parser;
 use config::{Cli, Config};
 use monitor::Monitor;
@@ -34,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("数据库: {}", db_path.display());
 
     let store = Arc::new(Store::open(&db_path)?);
+    let auth = Arc::new(Auth::open(&cfg.data_dir.join("lan-watch-auth.db"))?);
     let runtime_config = Arc::new(RwLock::new(cfg.clone()));
     let (tx, _) = broadcast::channel(128);
     let shutdown = Arc::new(Notify::new());
@@ -41,6 +44,7 @@ async fn main() -> anyhow::Result<()> {
 
     let monitor = Arc::new(Monitor::new(
         store,
+        auth.clone(),
         runtime_config,
         tx,
         shutdown.clone(),
@@ -59,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState {
         monitor,
+        auth,
         config_path: Arc::new(cli.config.clone()),
     };
     let app = api::router(state);
@@ -66,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     if cfg.is_public_listen() {
         tracing::warn!(
-            "安全提醒：listen={} 会监听所有网卡，局域网内任何人都能访问看板，且接口无鉴权（可改配置、触发扫描）；如非必要请改回 127.0.0.1，或用防火墙限制来源 IP",
+            "安全提醒：listen={} 会监听所有网卡，看板已启用管理员账号登录保护，请确认已设置强密码；如非必要请改回 127.0.0.1，或用防火墙限制来源 IP",
             cfg.listen
         );
     }

@@ -25,6 +25,8 @@
         <div class="meta-text">上次更新 <b id="last-update">--:--:--</b></div>
         <button class="btn" id="btn-scan">立即扫描</button>
         <button class="btn btn-primary" id="btn-config">参数设置</button>
+        <span class="auth-user" id="auth-user" hidden></span>
+        <button class="btn" id="btn-logout" hidden>退出登录</button>
       </div>
     </header>
 
@@ -195,6 +197,43 @@
       <div class="detail-history" id="detail-usage"><div class="empty">加载中…</div></div>
       <h3>状态变更历史</h3>
       <div class="detail-history" id="detail-history"></div>
+    </div>
+  </div>
+
+  <div class="overlay" id="auth-overlay" hidden>
+    <div class="auth-card">
+      <div class="auth-brand"><div class="brand-mark">LW</div><div><h1>LAN Watch</h1><p>局域网 IP 在线状态统计与趋势分析</p></div></div>
+      <div id="setup-panel" hidden>
+        <h2>首次使用 · 创建管理员账号</h2>
+        <p class="auth-desc">请设置管理员账号和密码以保护看板与配置接口。此操作<strong>不会清除</strong>已有的监控历史、设备记录或配置；后续新设备登录需输入账号密码，同一浏览器会记住登录状态。</p>
+        <form id="setup-form" autocomplete="on">
+          <label>账号（3~32 位字母/数字/下划线/连字符/点）
+            <input type="text" id="setup-user" name="username" minlength="3" maxlength="32" required autocomplete="username" placeholder="admin">
+          </label>
+          <label>密码（至少 8 位）
+            <input type="password" id="setup-pass" name="password" minlength="8" maxlength="256" required autocomplete="new-password" placeholder="请输入密码">
+          </label>
+          <label>确认密码
+            <input type="password" id="setup-pass2" name="password2" minlength="8" maxlength="256" required autocomplete="new-password" placeholder="再次输入密码">
+          </label>
+          <p class="form-msg" id="setup-error"></p>
+          <button type="submit" class="btn btn-primary auth-submit">创建账号并进入</button>
+        </form>
+      </div>
+      <div id="login-panel" hidden>
+        <h2>登录 LAN Watch</h2>
+        <p class="auth-desc">新会话需验证管理员账号和密码；登录状态在此浏览器保留，过期后需重新登录。</p>
+        <form id="login-form" autocomplete="on">
+          <label>账号
+            <input type="text" id="login-user" name="username" required autocomplete="username" placeholder="admin">
+          </label>
+          <label>密码
+            <input type="password" id="login-pass" name="password" required autocomplete="current-password" placeholder="请输入密码">
+          </label>
+          <p class="form-msg" id="login-error"></p>
+          <button type="submit" class="btn btn-primary auth-submit">登录</button>
+        </form>
+      </div>
     </div>
   </div>
 

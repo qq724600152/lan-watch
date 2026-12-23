@@ -105,6 +105,9 @@ start_process() {
     chmod +x "${BIN}" 2>/dev/null || true
 
     log_msg "Starting lan-watch (port=${PORT}, config=${CFG}, data=${DATA_DIR}) ..."
+    if [ ! -f "${DATA_DIR}/lan-watch-auth.db" ]; then
+        log_msg "首次打开 Web 后请按引导创建管理员账号与密码（不会清除既有监控数据）"
+    fi
     nohup "${BIN}" --config "${CFG}" --data-dir "${DATA_DIR}" --port "${PORT}" \
         >> "${LOG_FILE}" 2>&1 < /dev/null &
     local pid=$!

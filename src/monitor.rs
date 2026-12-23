@@ -1,3 +1,4 @@
+use crate::auth::Auth;
 use crate::config::Config;
 use crate::net::{
     ProbeSettings, Prober, cidr_hosts, detect_subnets, expand_targets, ip_in_cidr, read_arp_cache,
@@ -91,6 +92,7 @@ pub enum WsMessage {
 
 pub struct Monitor {
     pub store: Arc<Store>,
+    pub auth: Arc<Auth>,
     pub config: Arc<RwLock<Config>>,
     pub tx: broadcast::Sender<WsMessage>,
     scan_trigger: mpsc::UnboundedSender<()>,
@@ -103,6 +105,7 @@ pub struct Monitor {
 impl Monitor {
     pub fn new(
         store: Arc<Store>,
+        auth: Arc<Auth>,
         config: Arc<RwLock<Config>>,
         tx: broadcast::Sender<WsMessage>,
         shutdown: Arc<Notify>,
@@ -110,6 +113,7 @@ impl Monitor {
     ) -> Self {
         Self {
             store: store.clone(),
+            auth,
             config,
             tx,
             scan_trigger,
@@ -136,6 +140,10 @@ impl Monitor {
     pub async fn prune_now(&self) -> anyhow::Result<PruneStats> {
         let retention = self.config.read().await.history_retention_days;
         let stats = self.store.prune(retention)?;
+        // 定期清理过期登录会话；只操作 auth.db，不影响任何监控历史。
+        if let Err(err) = self.auth.cleanup_sessions(stats.at) {
+            tracing::warn!("登录会话定期清理失败: {err}");
+        }
         let counts = self.store.counts().unwrap_or_default();
         let mut maintenance = self.maintenance.write().await;
         maintenance.retention_days = retention;
