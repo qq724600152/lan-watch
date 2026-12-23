@@ -4,7 +4,8 @@ use crate::net::{
     reverse_hostname,
 };
 use crate::store::{
-    EventDto, PruneStats, StatsDto, Store, StoreCounts, TrendDto, now_ms, stats_from_devices,
+    EventDto, PruneStats, RECENT_OFFLINE_MS, StatsDto, Store, StoreCounts, TrendDto, now_ms,
+    stats_from_devices,
 };
 use futures::StreamExt;
 use serde::Serialize;
@@ -166,6 +167,7 @@ impl Monitor {
         let mut arp: HashMap<IpAddr, String> = HashMap::new();
         let mut arp_counter: u32 = u32::MAX;
         let mut last_invalid_subnets: Option<Vec<String>> = None;
+        let mut last_prune_attempt: i64 = 0;
         let mut cycle: u64 = 0;
 
         loop {
@@ -220,12 +222,27 @@ impl Monitor {
             let duration = started.elapsed().as_millis() as u64;
             let ts = now_ms();
 
-            let events = self
+            // 单轮数据库写入失败不应终结整个长稳进程：记录日志并退避后继续下一轮。
+            let events = match self
                 .store
-                .apply_sweep(&results, &arp, cfg.offline_threshold, ts)?;
+                .apply_sweep(&results, &arp, cfg.offline_threshold, ts)
+            {
+                Ok(events) => events,
+                Err(err) => {
+                    tracing::error!("本轮写入失败，10 秒后重试: {err:#}");
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+                        _ = self.shutdown.notified() => break,
+                    }
+                    continue;
+                }
+            };
             self.resolve_new_hostnames(&events).await;
 
-            if cycle.is_multiple_of(60) {
+            // 按时间触发清理（最多间隔 10 分钟），避免扫描间隔很大时
+            // 每 60 轮才清理一次导致保留期被拉长（例如间隔 1 小时 = 60 小时才清）。
+            if last_prune_attempt == 0 || ts - last_prune_attempt >= 600_000 {
+                last_prune_attempt = ts;
                 match self.prune_now().await {
                     Ok(stats) if stats.events > 0 || stats.devices > 0 || stats.usage > 0 => {
                         tracing::info!(
@@ -258,10 +275,14 @@ impl Monitor {
                 duration
             );
 
-            let snapshot = self.snapshot().await?;
-            let _ = self.tx.send(WsMessage::Snapshot {
-                data: Box::new(snapshot),
-            });
+            match self.snapshot().await {
+                Ok(snapshot) => {
+                    let _ = self.tx.send(WsMessage::Snapshot {
+                        data: Box::new(snapshot),
+                    });
+                }
+                Err(err) => tracing::warn!("本轮快照生成失败，保留上一轮视图: {err:#}"),
+            }
             if !events.is_empty() {
                 let _ = self.tx.send(WsMessage::Events { data: events });
             }
@@ -340,9 +361,10 @@ impl Monitor {
         }
 
         let devices = self.store.list_devices()?;
-        let stats = self.store.stats()?;
-        let trend = self.store.trend(cfg.trend_hours, 72)?;
-        let recent_events = self.store.events(200, now_ms() - 86_400_000)?;
+        let stats = stats_from_devices(&devices);
+        let trend_window = self.store.trend_window(cfg.trend_hours)?;
+        let trend = Store::trend_counts(&trend_window, 72, None);
+        let recent_events = self.store.events(200, generated_at - 86_400_000)?;
         let activity = self.store.recent_activity(generated_at)?;
 
         // 每个网段（域）单独成组，避免不同网段的数据混在一起。
@@ -362,17 +384,7 @@ impl Monitor {
             .map(|(name, group)| {
                 let ips: Vec<String> = group.iter().map(|d| d.ip.clone()).collect();
                 let allowed: HashSet<String> = ips.iter().cloned().collect();
-                let domain_trend = self
-                    .store
-                    .trend_for_ips(cfg.trend_hours, 72, &allowed)
-                    .unwrap_or_else(|err| {
-                        tracing::warn!("域 {name} 趋势计算失败: {err}");
-                        TrendDto {
-                            from: now_ms() - cfg.trend_hours as i64 * 3_600_000,
-                            bucket_ms: cfg.trend_hours as i64 * 3_600_000 / 72,
-                            counts: vec![0; 72],
-                        }
-                    });
+                let domain_trend = Store::trend_counts(&trend_window, 72, Some(&allowed));
                 let device_map: HashMap<IpAddr, &crate::store::DeviceDto> = group
                     .iter()
                     .filter_map(|device| device.ip.parse::<IpAddr>().ok().map(|ip| (ip, device)))
@@ -395,7 +407,7 @@ impl Monitor {
                         let flags = activity.get(&key);
                         let recent_offline = flags
                             .and_then(|f| f.last_offline_ts)
-                            .is_some_and(|ts| ts >= generated_at - 30 * 60_000);
+                            .is_some_and(|ts| ts >= generated_at - RECENT_OFFLINE_MS);
                         let recent_mac_change = flags.is_some_and(|f| f.mac_changed);
                         match device_map.get(&ip) {
                             Some(device) => IpSlotDto {

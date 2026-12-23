@@ -54,9 +54,11 @@ impl IntoResponse for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
+        // 内部错误只写日志，不把数据库路径等细节回显给未鉴权的 HTTP 客户端。
+        tracing::error!("请求处理失败: {err:#}");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: err.to_string(),
+            message: "内部错误，请查看服务日志".into(),
         }
     }
 }

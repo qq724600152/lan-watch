@@ -8,6 +8,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// 单次时间窗口读取的事件上限，防止极端抖动下内存失控。
+pub const MAX_WINDOW_EVENTS: usize = 500_000;
+/// 网格「刚离线」标记的判定窗口（与前端 30 分钟口径一致）。
+pub const RECENT_OFFLINE_MS: i64 = 30 * 60_000;
+
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -110,6 +115,15 @@ pub struct RawEvent {
     pub kind: String,
 }
 
+/// 一次读取的时间窗口基线 + 窗口内事件，供全局与多域趋势图复用，
+/// 避免每个域各做一次全历史扫描。
+pub struct EventWindow {
+    pub from: i64,
+    pub to: i64,
+    pub baseline: HashMap<String, bool>,
+    pub events: Vec<RawEvent>,
+}
+
 /// 一个 IP 的一段使用区间：同一 MAC 连续在线期间只保留一行，
 /// 每次探测只更新 last_seen，避免长期在线设备反复写行。
 #[derive(Debug, Clone, Serialize)]
@@ -143,7 +157,7 @@ pub struct StoreCounts {
 /// 网格着色用的近期活动标记，按 IP 批量返回，避免每格一次查询。
 #[derive(Debug, Clone, Default)]
 pub struct RecentActivity {
-    /// 最近一次判定离线的时间戳（事件落库时间，即"开始计算"的时刻）。
+    /// 最近 30 分钟内最近一次判定离线的时间戳（事件落库时间，即"开始计算"的时刻）。
     pub last_offline_ts: Option<i64>,
     /// 48 小时内该 IP 上出现了不同的 MAC / 设备。
     pub mac_changed: bool,
@@ -210,6 +224,7 @@ impl Store {
             );
             CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
             CREATE INDEX IF NOT EXISTS idx_events_ip_ts ON events(ip, ts);
+            CREATE INDEX IF NOT EXISTS idx_events_offline_ts ON events(ts, ip) WHERE kind = 'offline';
 
             CREATE TABLE IF NOT EXISTS ip_usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -221,6 +236,7 @@ impl Store {
                 last_seen INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_usage_ip_start ON ip_usage(ip, start_ts);
+            CREATE INDEX IF NOT EXISTS idx_usage_start ON ip_usage(start_ts);
             CREATE INDEX IF NOT EXISTS idx_usage_open ON ip_usage(end_ts, last_seen);
             "#,
         )?;
@@ -551,10 +567,6 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn stats(&self) -> anyhow::Result<StatsDto> {
-        Ok(stats_from_devices(&self.list_devices()?))
-    }
-
     pub fn events(&self, limit: usize, since: i64) -> anyhow::Result<Vec<EventDto>> {
         let conn = self
             .conn
@@ -606,50 +618,16 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn trend(&self, hours: u32, buckets: usize) -> anyhow::Result<TrendDto> {
-        let to = now_ms();
-        let from = to - (hours as i64) * 3_600_000;
-        let bucket_ms = ((to - from) / buckets as i64).max(1);
+    /// 当前设备 IP 集合，用于把基线读取限定在真实设备范围内。
+    pub fn device_ips(&self) -> anyhow::Result<HashSet<String>> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
-
-        let baseline: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(CASE WHEN kind = 'online' THEN 1 ELSE -1 END), 0) FROM events WHERE ts < ?1",
-            params![from],
-            |row| row.get(0),
-        )?;
-
-        let mut stmt = conn
-            .prepare("SELECT ts, kind FROM events WHERE ts >= ?1 AND ts <= ?2 ORDER BY ts, id")?;
-        let events = stmt
-            .query_map(params![from, to], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-
-        let mut current = baseline.max(0) as usize;
-        let mut counts = Vec::with_capacity(buckets);
-        let mut cursor = 0usize;
-        for index in 0..buckets {
-            let end = from + (index as i64 + 1) * bucket_ms;
-            while cursor < events.len() && events[cursor].0 <= end {
-                if events[cursor].1 == "online" {
-                    current += 1;
-                } else {
-                    current = current.saturating_sub(1);
-                }
-                cursor += 1;
-            }
-            counts.push(current);
-        }
-        Ok(TrendDto {
-            from,
-            bucket_ms,
-            counts,
-        })
+        let mut stmt = conn.prepare("SELECT ip FROM devices")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(Into::into)
     }
 
     /// 只读取时间窗口内的事件。数据爆炸时，固定取最早 N 条会让近期数据完全丢失，
@@ -672,71 +650,94 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// 窗口开始前每个 IP 的最后状态，用于还原窗口内的在线数/占用状态。
-    /// 用 SQL 窗口函数一次取回，避免把全部历史事件读进内存。
-    pub fn baseline_states(&self, before: i64) -> anyhow::Result<HashMap<String, bool>> {
+    /// 一次读取窗口基线与窗口内事件，供全局趋势与多个域共享，避免 N+1 次全历史扫描。
+    pub fn event_window(
+        &self,
+        from: i64,
+        to: i64,
+        ips: &HashSet<String>,
+    ) -> anyhow::Result<EventWindow> {
+        let baseline = self.baseline_states(from, ips)?;
+        let events = self
+            .raw_events_since(from, MAX_WINDOW_EVENTS)?
+            .into_iter()
+            .filter(|event| event.ts <= to)
+            .collect();
+        Ok(EventWindow {
+            from,
+            to,
+            baseline,
+            events,
+        })
+    }
+
+    /// 窗口开始前指定 IP 的最后状态：按 `(ip, ts)` 索引逐 IP 反向定位一条，
+    /// 不再对全部历史事件做窗口函数全表扫描。
+    pub fn baseline_states(
+        &self,
+        before: i64,
+        ips: &HashSet<String>,
+    ) -> anyhow::Result<HashMap<String, bool>> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         let mut stmt = conn.prepare(
-            "SELECT ip, kind FROM ( \
-                SELECT ip, kind, ROW_NUMBER() OVER (PARTITION BY ip ORDER BY ts DESC, id DESC) AS rn \
-                FROM events WHERE ts < ?1 \
-             ) WHERE rn = 1",
+            "SELECT kind FROM events WHERE ip = ?1 AND ts < ?2 ORDER BY ts DESC, id DESC LIMIT 1",
         )?;
-        let rows = stmt.query_map(params![before], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)? == "online",
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<HashMap<_, _>>>()
-            .map_err(Into::into)
+        let mut result = HashMap::with_capacity(ips.len());
+        for ip in ips {
+            let kind: Option<String> = stmt
+                .query_row(params![ip, before], |row| row.get(0))
+                .optional()?;
+            if let Some(kind) = kind {
+                result.insert(ip.clone(), kind == "online");
+            }
+        }
+        Ok(result)
     }
 
-    /// 指定 IP 集合（一个域）的在线数量趋势。
-    pub fn trend_for_ips(
-        &self,
-        hours: u32,
+    /// 纯计算：基于共享窗口还原趋势桶，可按域过滤 IP。
+    pub fn trend_counts(
+        window: &EventWindow,
         buckets: usize,
-        allowed: &HashSet<String>,
-    ) -> anyhow::Result<TrendDto> {
-        let to = now_ms();
-        let from = to - (hours as i64) * 3_600_000;
-        let bucket_ms = ((to - from) / buckets as i64).max(1);
-        let baseline = self
-            .baseline_states(from)?
-            .into_iter()
-            .filter(|(ip, _)| allowed.contains(ip))
-            .filter(|(_, online)| *online)
+        allowed: Option<&HashSet<String>>,
+    ) -> TrendDto {
+        let bucket_ms = ((window.to - window.from).max(1) / buckets as i64).max(1);
+        let mut current = window
+            .baseline
+            .iter()
+            .filter(|(ip, online)| **online && allowed.is_none_or(|set| set.contains(*ip)))
             .count();
-        let events: Vec<RawEvent> = self
-            .raw_events_since(from, 1_000_000)?
-            .into_iter()
-            .filter(|event| allowed.contains(&event.ip))
-            .collect();
-
-        let mut current = baseline;
         let mut counts = Vec::with_capacity(buckets);
         let mut cursor = 0usize;
         for index in 0..buckets {
-            let end = from + (index as i64 + 1) * bucket_ms;
-            while cursor < events.len() && events[cursor].ts <= end {
-                if events[cursor].kind == "online" {
-                    current += 1;
-                } else {
-                    current = current.saturating_sub(1);
+            let end = window.from + (index as i64 + 1) * bucket_ms;
+            while cursor < window.events.len() && window.events[cursor].ts <= end {
+                if allowed.is_none_or(|set| set.contains(&window.events[cursor].ip)) {
+                    if window.events[cursor].kind == "online" {
+                        current += 1;
+                    } else {
+                        current = current.saturating_sub(1);
+                    }
                 }
                 cursor += 1;
             }
             counts.push(current);
         }
-        Ok(TrendDto {
-            from,
+        TrendDto {
+            from: window.from,
             bucket_ms,
             counts,
-        })
+        }
+    }
+
+    /// 仅读取一次趋势窗口，供多域复用。
+    pub fn trend_window(&self, hours: u32) -> anyhow::Result<EventWindow> {
+        let to = now_ms();
+        let from = to - (hours as i64) * 3_600_000;
+        let ips = self.device_ips()?;
+        self.event_window(from, to, &ips)
     }
 
     /// 坐席占用矩阵：按 IP × 时间桶还原在线/离线/未采集状态。
@@ -768,7 +769,7 @@ impl Store {
         let allowed: HashSet<String> = devices.iter().map(|d| d.ip.clone()).collect();
 
         let mut grouped: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-        for event in self.raw_events_since(from, 1_000_000)? {
+        for event in self.raw_events_since(from, MAX_WINDOW_EVENTS)? {
             if allowed.contains(&event.ip) {
                 grouped
                     .entry(event.ip)
@@ -776,7 +777,7 @@ impl Store {
                     .push((event.ts, event.kind));
             }
         }
-        let baseline = self.baseline_states(from)?;
+        let baseline = self.baseline_states(from, &allowed)?;
         for values in grouped.values_mut() {
             values.sort_by_key(|item| item.0);
         }
@@ -885,10 +886,10 @@ impl Store {
             "DELETE FROM ip_usage WHERE end_ts IS NULL AND last_seen < ?1",
             params![cutoff],
         )?;
-        // 设备本身只在长期失联且保留期内没有任何事件时才清理，避免丢失还在活跃的历史。
+        // 设备本身只在长期失联且保留期内没有事件时才清理，避免丢失还在活跃的历史。
         let devices = tx.execute(
             "DELETE FROM devices WHERE last_seen < ?1 AND NOT EXISTS \
-             (SELECT 1 FROM events e WHERE e.ip = devices.ip)",
+             (SELECT 1 FROM events e WHERE e.ip = devices.ip AND e.ts >= ?1)",
             params![cutoff],
         )?;
         tx.commit()?;
@@ -913,7 +914,9 @@ impl Store {
         Ok(stats)
     }
 
-    /// 一次性取出每个 IP 的最近离线时间与 48 小时内 MAC 变化标记。
+    /// 一次性取出每个 IP 的近期离线时间（30 分钟内）与 48 小时内 MAC 变化标记。
+    /// 只查时间窗口内的数据，窗口前 MAC 基线按 `(ip, start_ts)` 索引单点反查，
+    /// 避免每轮扫描全表读取并排序 `ip_usage` / `events`。
     pub fn recent_activity(&self, now: i64) -> anyhow::Result<HashMap<String, RecentActivity>> {
         let conn = self
             .conn
@@ -921,10 +924,12 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         let mut result: HashMap<String, RecentActivity> = HashMap::new();
 
+        let offline_from = now - RECENT_OFFLINE_MS;
         let mut offline = conn.prepare(
-            "SELECT ip, MAX(ts) FROM events WHERE kind = 'offline' AND ts <= ?1 GROUP BY ip",
+            "SELECT ip, MAX(ts) FROM events \
+             WHERE kind = 'offline' AND ts >= ?1 AND ts <= ?2 GROUP BY ip",
         )?;
-        let rows = offline.query_map(params![now], |row| {
+        let rows = offline.query_map(params![offline_from, now], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
         for row in rows {
@@ -933,42 +938,39 @@ impl Store {
         }
         drop(offline);
 
-        // MAC 变化：48 小时内出现与窗口前不同的 MAC，或窗口内自身出现多个 MAC。
         let mac_cutoff = now - 48 * 3_600_000;
-        let mut usage =
-            conn.prepare("SELECT ip, mac, start_ts FROM ip_usage ORDER BY ip, start_ts, id")?;
-        let rows = usage.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-        let mut previous_macs: HashMap<String, Option<String>> = HashMap::new();
-        let mut window_macs: HashMap<String, HashSet<String>> = HashMap::new();
-        for row in rows {
-            let (ip, mac, start) = row?;
-            let entries = result.entry(ip.clone()).or_default();
-            if start >= mac_cutoff {
-                if let Some(ref mac) = mac {
-                    window_macs
-                        .entry(ip.clone())
-                        .or_default()
-                        .insert(mac.clone());
+        let window_macs = {
+            let mut usage = conn
+                .prepare("SELECT ip, mac FROM ip_usage WHERE start_ts >= ?1 AND start_ts <= ?2")?;
+            let rows = usage.query_map(params![mac_cutoff, now], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?;
+            let mut grouped: HashMap<String, HashSet<String>> = HashMap::new();
+            for row in rows {
+                let (ip, mac) = row?;
+                let set = grouped.entry(ip).or_default();
+                if let Some(mac) = mac {
+                    set.insert(mac);
                 }
-                let prev = previous_macs.get(&ip).cloned().flatten();
-                if let (Some(ref current), Some(ref prev)) = (mac, prev)
-                    && current != prev
-                {
-                    entries.mac_changed = true;
-                }
-            } else {
-                previous_macs.insert(ip, mac);
             }
-        }
-        drop(usage);
+            grouped
+        };
+
+        let mut prior_stmt = conn.prepare(
+            "SELECT mac FROM ip_usage WHERE ip = ?1 AND start_ts < ?2 \
+             ORDER BY start_ts DESC, id DESC LIMIT 1",
+        )?;
         for (ip, macs) in window_macs {
-            if macs.len() > 1 {
+            let mac_changed = macs.len() > 1 || {
+                let prior = prior_stmt
+                    .query_row(params![&ip, mac_cutoff], |row| {
+                        row.get::<_, Option<String>>(0)
+                    })
+                    .optional()?
+                    .flatten();
+                prior.is_some_and(|prior| macs.iter().any(|mac| mac != &prior))
+            };
+            if mac_changed {
                 result.entry(ip).or_default().mac_changed = true;
             }
         }
@@ -1235,9 +1237,55 @@ mod tests {
         let recent = activity.get("10.0.0.5").unwrap();
         assert!(recent.last_offline_ts.is_some());
         assert!(recent.mac_changed, "48 小时内 MAC 变化应被标记");
-        let old = activity.get("10.0.0.6").unwrap();
-        assert!(old.last_offline_ts.is_some());
-        assert!(!old.mac_changed);
+        assert!(
+            activity
+                .get("10.0.0.6")
+                .and_then(|a| a.last_offline_ts)
+                .is_none(),
+            "超过 30 分钟的离线事件不应进入近期标记"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn shared_event_window_renders_global_and_domain_trends() {
+        let (store, path) = temp_store("shared-window");
+        let now = now_ms();
+        let from = now - 3_600_000;
+        {
+            let conn = store.conn.lock().unwrap();
+            for ip in ["10.0.1.1", "10.0.2.1"] {
+                conn.execute(
+                    "INSERT INTO events (ip, ts, kind) VALUES (?1, ?2, 'online')",
+                    params![ip, from - 60_000],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO events (ip, ts, kind) VALUES ('10.0.1.1', ?1, 'offline')",
+                params![from + 600_000],
+            )
+            .unwrap();
+        }
+        let ips = store.device_ips().unwrap_or_default();
+        let ips = if ips.is_empty() {
+            HashSet::from(["10.0.1.1".to_string(), "10.0.2.1".to_string()])
+        } else {
+            ips
+        };
+        let window = store.event_window(from, now, &ips).unwrap();
+        assert_eq!(window.baseline.len(), 2);
+        assert_eq!(
+            window.baseline.values().filter(|online| **online).count(),
+            2
+        );
+        let global = Store::trend_counts(&window, 3, None);
+        let domain =
+            Store::trend_counts(&window, 3, Some(&HashSet::from(["10.0.1.1".to_string()])));
+        assert_eq!(global.counts[0], 1, "窗口前两条在线，首桶内 1 台离线");
+        assert_eq!(global.counts[2], 1, "另一台仍在线");
+        assert_eq!(domain.counts[0], 0, "单域首桶内唯一 IP 离线后归零");
+        assert_eq!(domain.counts[2], 0, "单域保持离线");
         cleanup(&path);
     }
 
@@ -1269,7 +1317,9 @@ mod tests {
         }
         let events = store.raw_events_since(from, 100).unwrap();
         assert_eq!(events.len(), 2, "窗口读取必须忽略窗口外历史");
-        let baseline = store.baseline_states(from).unwrap();
+        let baseline = store
+            .baseline_states(from, &HashSet::from(["10.0.0.9".to_string()]))
+            .unwrap();
         assert_eq!(baseline.get("10.0.0.9"), Some(&true));
         cleanup(&path);
     }
