@@ -283,7 +283,8 @@
   function gridTooltipHtml(slot, domain) {
     const status = !slot.discovered ? '未发现' : slot.online ? '在线' : '离线';
     const color = !slot.discovered ? '#8c9ab4' : slot.online ? '#2fe0a6' : '#ff6b7a';
-    const method = ({ icmp: 'ICMP', tcp: 'TCP' })[slot.method] || '--';
+    const method = ({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[slot.method] || '--';
+    const device = (snapshot?.devices || []).find((d) => d.ip === slot.ip);
     const recent = (snapshot?.recent_events || [])
       .filter((event) => event.ip === slot.ip)
       .sort((a, b) => b.ts - a.ts)
@@ -305,6 +306,8 @@
       <div class="row"><span>累计在线</span><b>${esc(fmtDuration(slot.total_online_ms))}</b></div>
       <div class="row"><span>可用率 / 上线</span><b>${(slot.availability * 100).toFixed(1)}% / ${slot.sessions}</b></div>
       <div class="row"><span>最近探测</span><b>${slot.last_seen ? esc(fmtFullTime(slot.last_seen)) : '--'}</b></div>
+      ${device?.open_ports?.length ? `<div class="row"><span>开放端口</span><b>${esc(device.open_ports.join(', '))}</b></div>` : ''}
+      ${device?.service_info ? `<div class="row"><span>服务探查</span><b>${esc(device.service_info)}</b></div>` : ''}
       <div class="hist">最近状态：${esc(recent || '暂无')}</div>`;
   }
 
@@ -354,8 +357,8 @@
       for (const slot of slots) {
         const cell = document.createElement('div');
         const state = !slot.discovered ? 'undiscovered' : slot.online ? 'online' : 'offline';
-        const method = slot.online && slot.method === 'tcp' ? 'tcp'
-          : slot.online && slot.method === 'icmp' ? 'icmp' : 'none';
+        const method = slot.online && ['icmp', 'tcp', 'arp'].includes(slot.method)
+          ? slot.method : 'none';
         // 三个维度各自一条竖条，互不覆盖：状态 / 探测方式 / 近期活动。
         const activity = slot.recent_offline ? 'recent-offline'
           : slot.recent_mac_change ? 'recent-mac' : 'none';
@@ -472,6 +475,11 @@
     form.elements.enable_icmp.checked = config.enable_icmp;
     form.elements.enable_tcp.checked = config.enable_tcp;
     form.elements.enable_arp.checked = config.enable_arp;
+    form.elements.enable_arp_probe.checked = !!config.enable_arp_probe;
+    form.elements.arp_probe_timeout_ms.value = config.arp_probe_timeout_ms ?? 350;
+    form.elements.fast_offline_confirm.checked = config.fast_offline_confirm !== false;
+    form.elements.offline_check_secs.value = config.offline_check_secs ?? 2;
+    form.elements.enable_service_probe.checked = config.enable_service_probe !== false;
     form.elements.trend_hours.value = config.trend_hours;
     form.elements.history_retention_days.value = config.history_retention_days;
   }
@@ -505,6 +513,11 @@
       enable_icmp: values.has('enable_icmp'),
       enable_tcp: values.has('enable_tcp'),
       enable_arp: values.has('enable_arp'),
+      enable_arp_probe: values.has('enable_arp_probe'),
+      arp_probe_timeout_ms: Number(values.get('arp_probe_timeout_ms')),
+      fast_offline_confirm: values.has('fast_offline_confirm'),
+      offline_check_secs: Number(values.get('offline_check_secs')),
+      enable_service_probe: values.has('enable_service_probe'),
     };
     try {
       const response = await fetch('/api/config', {
@@ -516,6 +529,10 @@
       $('config-msg').style.color = 'var(--green)';
       $('config-msg').textContent = result.message;
       await fetchSnapshot();
+      // 后端已立即触发扫描；短时间内补拉几次，确保 WebSocket 断开时 UI 也能及时刷新。
+      for (const delay of [600, 1600, 3200]) {
+        setTimeout(() => { if (!authRequired) fetchSnapshot(); }, delay);
+      }
     } catch (err) {
       $('config-msg').style.color = 'var(--red)';
       $('config-msg').textContent = err.message;
@@ -684,6 +701,21 @@
       <div><span>累计在线</span><b>${esc(fmtDuration(device.total_online_ms))}</b></div>
       <div><span>可用率</span><b>${(device.availability * 100).toFixed(1)}%</b></div>
       <div><span>上线次数 / 平均延迟</span><b>${device.sessions} / ${esc(fmtLatency(device.latency_ms))}</b></div>`;
+    const extra = [
+      device.method ? `探测方式：<b>${esc(({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[device.method] || device.method)}</b>` : null,
+      device.open_ports?.length ? `开放端口：<b>${esc(device.open_ports.join(', '))}</b>` : null,
+      device.service_info ? `服务探查：<b>${esc(device.service_info)}</b>` : null,
+    ].filter(Boolean).join('　');
+    let extraEl = $('detail-extra');
+    if (extra) {
+      if (!extraEl) {
+        $('detail-stats').insertAdjacentHTML('afterend', '<p class="detail-extra" id="detail-extra"></p>');
+        extraEl = $('detail-extra');
+      }
+      extraEl.innerHTML = extra;
+    } else if (extraEl) {
+      extraEl.remove();
+    }
     $('detail-history').innerHTML = history.length ? history.map((event) => `
       <div class="detail-row">
         <span class="t">${esc(fmtFullTime(event.ts))}</span>

@@ -5,8 +5,9 @@
 ## 功能
 
 - **手动配置扫描网段**：首次使用需自行在 `config.toml` 或 Web「参数设置」填写 CIDR；`subnets` 为空时不自动扫描或铺开本机网卡的所有 IP，参数抽屉会列出本机网卡网段仅作填写参考。
-- **并发在线探测**：ICMP Echo（非特权 socket）+ TCP 端口连接探测并行执行；ARP 缓存补全 MAC；首次上线异步反查主机名。
-- **抗抖动状态机**：连续 N 轮探测失败才判定离线，避免偶发丢包造成统计抖动；进程重启时自动结算遗留在线会话，不把停机时间计入在线时长。
+- **多通道并发探测**：ICMP Echo（非特权 socket）+ TCP 端口连接探测并行执行；Linux 同网段额外主动 ARP 探测（可发现禁用 ICMP/TCP 的设备并取真实 MAC）；被动读取 `arp -a` / `/proc/net/arp` 补全 MAC。TCP 命中端口明细、HTTP/HTTPS 服务指纹（状态/Server/标题）、mDNS / NetBIOS 主机名在上线时异步补充采集，不阻塞扫描周期。
+- **抗抖动 + 快速离线判定**：在线设备单次失联会立即短超时复核两次，真实关机在当轮即判离线（约 1~2 秒）；复核仍失败才累计失败轮数，避免偶发丢包误报。大网段边扫边分批写库推快照，不等整轮扫完。进程正常退出与重启时都会结算遗留在线会话，停机时间不计入在线时长；网段变更或排除 IP 后脱离扫描范围的设备也会即时结算，不会永久停留在关机前的动态。
+- **配置保存即时生效**：Web「参数设置」保存后立即触发一轮扫描并推送新快照，无需等当前扫描间隔结束。
 - **累计在线时长与可用率**：按会话累加，记录上线次数、平均延迟、探测次数。
 - **按域分组**：`subnets` 中每个 CIDR 视为一个域，看板顶部可切换「全部域 / 某个网段」，切换后 KPI、三张图、事件流和设备清单都只显示该域，不与其他网段混在一起。
 - **可视化**：在线/离线环形图、累计在线时长 TOP10 柱状图、在线数趋势折线图、实时状态变更流、设备清单与单 IP 在线时间线。全部图表由内嵌 ECharts 渲染，无需外网。
@@ -107,6 +108,9 @@ python .\01-fnos-packaging\build_fpk.py
 | `ports` | `80,443,445,22,8080,3389` | TCP 探测端口 |
 | `offline_threshold` | `2` | 连续失败多少轮判定离线 |
 | `enable_icmp` / `enable_tcp` / `enable_arp` | `true` | 探测方式开关 |
+| `enable_arp_probe` / `arp_probe_timeout_ms` | `true` / `350` | Linux 同网段主动 ARP 探测及等待回复超时（需 root raw socket，无权限自动降级） |
+| `fast_offline_confirm` / `offline_check_secs` | `true` / `2` | 在线设备失联立即短超时复核，并按秒级看门狗巡检在线 IP，与完整扫描间隔解耦 |
+| `enable_service_probe` | `true` | 上线后异步补充 HTTP 指纹、mDNS / NetBIOS 主机名与开放端口明细 |
 | `history_retention_days` | `90` | 历史保留天数；Web 修改后立即清理 |
 | `trend_hours` | `24` | 趋势图展示时长 |
 | `arp_refresh_every` | `3` | ARP 刷新周期（轮） |
@@ -117,7 +121,8 @@ python .\01-fnos-packaging\build_fpk.py
 
 - ICMP 使用 `surge-ping` 的非特权 datagram socket，通常无需管理员权限；若系统禁止创建该 socket，会自动降级为 TCP + ARP，日志中会有提示。
 - TCP 探测能发现开放了常见端口的设备；部分设备只响应 ICMP 但无开放端口，此时依赖 ICMP 通道。
-- ARP 缓存只反映近期通信过的设备，作为 MAC 补全手段，不作为在线判据。
+- 被动 ARP 缓存（`arp -a` / `/proc/net/arp`）只反映近期通信过的设备，作为 MAC 补全手段，不作为在线判据；Linux 主动 ARP 则直接向同二层网段发 ARP Request，可在 ICMP/TCP 均被拦截时判活并获取 MAC，但要求能创建 AF_PACKET raw socket（飞牛 FPK 以 root 运行满足），无权限时自动降级为 ICMP/TCP。
+- HTTP 指纹与 mDNS / NetBIOS 主机名属于辅助探查，失败不影响在线状态判定；结果可在网格悬浮与 IP 详情中查看。
 - 防火墙可能过滤 ICMP 或部分端口；若某些设备长期显示离线但确实在线，可在「参数设置」里调整端口列表或增大超时。
 
 ## HTTP 接口

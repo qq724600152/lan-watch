@@ -366,6 +366,8 @@ async fn update_config(
         String::new()
     };
 
+    // 参数保存后立即触发一轮扫描，不等当前扫描间隔结束；前端会收到 WS 新快照。
+    state.monitor.trigger_scan();
     let snapshot = state.monitor.snapshot().await;
     match snapshot {
         Ok(data) => {
@@ -377,7 +379,7 @@ async fn update_config(
     }
     Ok(Json(json!({
         "ok": true,
-        "message": format!("配置已保存并即时生效{prune_result}"),
+        "message": format!("配置已保存并即时生效，已立即触发扫描{prune_result}"),
     })))
 }
 

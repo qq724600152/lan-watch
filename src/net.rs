@@ -18,6 +18,8 @@ pub struct ProbeResult {
     pub online: bool,
     pub latency_ms: f64,
     pub method: &'static str,
+    /// 本次探测命中的 TCP 端口（ICMP 成功时也会并行采集，便于更完善地展示设备服务）。
+    pub open_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,9 @@ pub struct ProbeSettings {
     pub ports: Vec<u16>,
     pub enable_icmp: bool,
     pub enable_tcp: bool,
+    /// Linux 同网段主动 ARP 探测（可发现禁用 ICMP/TCP 的设备并补全 MAC）。
+    pub enable_arp_probe: bool,
+    pub arp_probe_timeout_ms: u64,
 }
 
 impl ProbeSettings {
@@ -39,6 +44,8 @@ impl ProbeSettings {
             ports: cfg.ports.clone(),
             enable_icmp: cfg.enable_icmp,
             enable_tcp: cfg.enable_tcp,
+            enable_arp_probe: cfg.enable_arp_probe,
+            arp_probe_timeout_ms: cfg.arp_probe_timeout_ms,
         }
     }
 }
@@ -66,9 +73,17 @@ impl Prober {
         self.icmp_client.is_some()
     }
 
-    pub async fn sweep(&self, targets: &[IpAddr], settings: &ProbeSettings) -> Vec<ProbeResult> {
+    /// 边扫边按批投递结果，避免大网段必须等整轮扫完才更新状态与离线。
+    pub async fn sweep_to(
+        &self,
+        targets: &[IpAddr],
+        settings: &ProbeSettings,
+        chunk_size: usize,
+        tx: tokio::sync::mpsc::UnboundedSender<Vec<ProbeResult>>,
+    ) {
+        let chunk_size = chunk_size.max(1);
         let semaphore = Arc::new(Semaphore::new(settings.concurrency));
-        let mut results = futures::stream::iter(targets.iter().copied())
+        let mut stream = futures::stream::iter(targets.iter().copied())
             .map(|ip| {
                 let sem = semaphore.clone();
                 async move {
@@ -76,11 +91,30 @@ impl Prober {
                     Some(self.probe(ip, settings).await)
                 }
             })
-            .buffer_unordered(settings.concurrency)
-            .collect::<Vec<_>>()
-            .await;
-        results.retain(|r| r.is_some());
-        results.into_iter().flatten().collect()
+            .buffer_unordered(settings.concurrency);
+        let mut batch = Vec::with_capacity(chunk_size);
+        while let Some(item) = stream.next().await {
+            if let Some(result) = item {
+                batch.push(result);
+            }
+            if batch.len() >= chunk_size && tx.send(std::mem::take(&mut batch)).is_err() {
+                return;
+            }
+        }
+        if !batch.is_empty() {
+            let _ = tx.send(batch);
+        }
+    }
+
+    /// 在线设备本轮失联后的即时复核：短超时、连续确认，防止因单轮丢包误报离线，
+    /// 同时让真正关机的设备在数秒内判定离线，而不必等满多个扫描周期。
+    pub async fn probe_fast(&self, ip: IpAddr, settings: &ProbeSettings) -> ProbeResult {
+        let fast = ProbeSettings {
+            icmp_timeout: settings.icmp_timeout.min(Duration::from_millis(250)),
+            tcp_timeout: settings.tcp_timeout.min(Duration::from_millis(180)),
+            ..settings.clone()
+        };
+        self.probe(ip, &fast).await
     }
 
     async fn probe(&self, ip: IpAddr, settings: &ProbeSettings) -> ProbeResult {
@@ -104,7 +138,7 @@ impl Prober {
 
         let tcp_future = async {
             if !settings.enable_tcp || settings.ports.is_empty() {
-                return None;
+                return (None, Vec::new());
             }
             let probes = settings.ports.iter().map(|port| {
                 let addr = SocketAddr::new(ip, *port);
@@ -112,36 +146,44 @@ impl Prober {
                     let started = Instant::now();
                     match tokio::time::timeout(settings.tcp_timeout, TcpStream::connect(addr)).await
                     {
-                        Ok(Ok(_stream)) => Some(started.elapsed().as_secs_f64() * 1000.0),
+                        Ok(Ok(_stream)) => Some((*port, started.elapsed().as_secs_f64() * 1000.0)),
                         _ => None,
                     }
                 }
             });
-            let best = futures::future::join_all(probes)
+            let hits: Vec<(u16, f64)> = futures::future::join_all(probes)
                 .await
                 .into_iter()
                 .flatten()
+                .collect();
+            let best = hits
+                .iter()
+                .map(|(_, latency)| *latency)
                 .fold(f64::INFINITY, f64::min);
             if best.is_finite() {
-                Some((best, "tcp"))
+                let mut ports: Vec<u16> = hits.into_iter().map(|(port, _)| port).collect();
+                ports.sort_unstable();
+                (Some((best, "tcp")), ports)
             } else {
-                None
+                (None, Vec::new())
             }
         };
 
-        let (icmp, tcp) = tokio::join!(icmp_future, tcp_future);
+        let (icmp, (tcp, open_ports)) = tokio::join!(icmp_future, tcp_future);
         match resolve_probe(icmp, tcp) {
             Some((latency_ms, method)) => ProbeResult {
                 ip,
                 online: true,
                 latency_ms,
                 method,
+                open_ports,
             },
             None => ProbeResult {
                 ip,
                 online: false,
                 latency_ms: 0.0,
                 method: "none",
+                open_ports: Vec::new(),
             },
         }
     }
@@ -255,24 +297,40 @@ pub fn expand_targets(subnets: &[String], excluded: &[IpAddr]) -> anyhow::Result
 }
 
 /// 解析系统 ARP 缓存，返回 IP -> MAC 映射。跨平台，无需管理员权限。
+/// Linux 下 net-tools（arp 命令）可能未安装，直接补读 /proc/net/arp。
 pub async fn read_arp_cache() -> HashMap<IpAddr, String> {
     tokio::task::spawn_blocking(|| {
-        let output = Command::new("arp").arg("-a").output();
         let mut map = HashMap::new();
-        let Ok(output) = output else { return map };
-        if !output.status.success() {
-            return map;
+        if let Ok(output) = Command::new("arp").arg("-a").output()
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let ip = line.split_whitespace().find_map(|token| {
+                    let t = token.trim_matches(|c: char| c == '(' || c == ')');
+                    t.parse::<IpAddr>().ok()
+                });
+                let Some(ip) = ip else { continue };
+                if let Some(mac) = line.split_whitespace().find_map(looks_like_mac) {
+                    map.insert(ip, mac);
+                }
+            }
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let ip = line.split_whitespace().find_map(|token| {
-                let t = token.trim_matches(|c: char| c == '(' || c == ')');
-                t.parse::<IpAddr>().ok()
-            });
-            let Some(ip) = ip else { continue };
-            let mac = line.split_whitespace().find_map(looks_like_mac);
-            if let Some(mac) = mac {
-                map.insert(ip, mac);
+        #[cfg(target_os = "linux")]
+        if let Ok(text) = std::fs::read_to_string("/proc/net/arp") {
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 4 {
+                    continue;
+                }
+                let Ok(ip) = cols[0].parse::<IpAddr>() else {
+                    continue;
+                };
+                if let Some(mac) = looks_like_mac(cols[3])
+                    && mac != "00:00:00:00:00:00"
+                {
+                    map.insert(ip, mac);
+                }
             }
         }
         map

@@ -33,6 +33,8 @@ pub struct DeviceDto {
     pub sessions: u32,
     pub latency_ms: Option<f64>,
     pub method: Option<String>,
+    pub open_ports: Vec<u16>,
+    pub service_info: Option<String>,
     pub probes: u32,
     pub hits: u32,
     pub availability: f64,
@@ -250,6 +252,17 @@ impl Store {
         if !has_method {
             conn.execute("ALTER TABLE devices ADD COLUMN method TEXT", [])?;
         }
+        let cols = {
+            let mut stmt = conn.prepare("PRAGMA table_info(devices)")?;
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !cols.iter().any(|name| name == "open_ports") {
+            conn.execute("ALTER TABLE devices ADD COLUMN open_ports TEXT", [])?;
+        }
+        if !cols.iter().any(|name| name == "service_info") {
+            conn.execute("ALTER TABLE devices ADD COLUMN service_info TEXT", [])?;
+        }
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -257,8 +270,8 @@ impl Store {
         Ok(store)
     }
 
-    /// 进程重启后把遗留的在线会话在启动时刻关闭，避免把停机时间算进在线时长。
-    fn close_stale_sessions(&self, ts: i64) -> anyhow::Result<()> {
+    /// 进程重启或正常退出时把遗留的在线会话在当前时刻关闭，避免把停机时间算进在线时长。
+    pub fn close_stale_sessions(&self, ts: i64) -> anyhow::Result<()> {
         let conn = self
             .conn
             .lock()
@@ -307,12 +320,76 @@ impl Store {
         Ok(())
     }
 
+    /// 当前被判定为在线的所有 IP；用于快速复核失联设备与清理脱离扫描范围的在线会话。
+    pub fn online_ips(&self) -> anyhow::Result<HashSet<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare("SELECT ip FROM devices WHERE is_online = 1")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().collect())
+    }
+
+    /// 配置网段变更后，把不再被探测但仍标记在线的设备在当前时刻结算为离线，
+    /// 避免它们永久停留在关机前的动态。
+    pub fn settle_ips(&self, ips: &[String], ts: i64) -> anyhow::Result<Vec<EventDto>> {
+        if ips.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let tx = conn.unchecked_transaction()?;
+        let mut events = Vec::new();
+        for ip in ips {
+            let since: Option<i64> = tx
+                .query_row(
+                    "SELECT online_since FROM devices WHERE ip = ?1 AND is_online = 1",
+                    params![ip],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(since) = since else { continue };
+            let elapsed = (ts - since).max(0);
+            tx.execute(
+                "UPDATE devices SET is_online = 0, online_since = NULL, miss_streak = 0, \
+                 total_online_ms = total_online_ms + ?2 WHERE ip = ?1",
+                params![ip, elapsed],
+            )?;
+            tx.execute(
+                "INSERT INTO events (ip, ts, kind, latency_ms) VALUES (?1, ?2, 'offline', NULL)",
+                params![ip, ts],
+            )?;
+            events.push(EventDto {
+                id: tx.last_insert_rowid(),
+                ip: ip.clone(),
+                ts,
+                kind: "offline".into(),
+                latency_ms: None,
+            });
+            tx.execute(
+                "UPDATE ip_usage SET end_ts = ?2 WHERE ip = ?1 AND end_ts IS NULL",
+                params![ip, ts],
+            )?;
+        }
+        tx.commit()?;
+        Ok(events)
+    }
+
+    /// `fast_confirmed` 中的 IP 已由即时短超时复核连续确认失联，
+    /// 额外计入失败轮数，使真实关机在当轮即被判离线（仍保留抗偶发丢包能力）。
     pub fn apply_sweep(
         &self,
         results: &[ProbeResult],
         arp: &HashMap<IpAddr, String>,
         offline_threshold: u32,
         ts: i64,
+        fast_confirmed: &HashSet<String>,
     ) -> anyhow::Result<Vec<EventDto>> {
         let conn = self
             .conn
@@ -417,14 +494,16 @@ impl Store {
                     sessions += 1;
                     event_kind = Some("online");
                 }
+                let ports_json = serde_json::to_string(&result.open_ports).unwrap_or_default();
                 tx.execute(
                     "UPDATE devices SET is_online = 1, online_since = ?2, miss_streak = 0, \
                      last_seen = ?3, latency_ms = ?4, probes = probes + 1, hits = hits + 1, sessions = ?5, \
-                     method = ?6 WHERE id = ?1",
-                    params![id, new_since, ts, latency, sessions, result.method],
+                     method = ?6, open_ports = ?7 WHERE id = ?1",
+                    params![id, new_since, ts, latency, sessions, result.method, ports_json],
                 )?;
             } else {
-                let current_streak = old_streak.saturating_add(1);
+                let extra_miss = u32::from(fast_confirmed.contains(&key)) * 2;
+                let current_streak = old_streak.saturating_add(1 + extra_miss);
                 if was_online {
                     tx.execute(
                         "UPDATE devices SET miss_streak = ?3, probes = probes + 1, latency_ms = ?2 WHERE id = ?1",
@@ -530,6 +609,18 @@ impl Store {
         Ok(())
     }
 
+    pub fn set_service_info(&self, ip: &str, info: &str) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        conn.execute(
+            "UPDATE devices SET service_info = ?2 WHERE ip = ?1",
+            params![ip, info],
+        )?;
+        Ok(())
+    }
+
     pub fn list_devices(&self) -> anyhow::Result<Vec<DeviceDto>> {
         let conn = self
             .conn
@@ -537,11 +628,17 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         let mut stmt = conn.prepare(
             "SELECT ip, mac, hostname, is_online, first_seen, last_seen, online_since, \
-             total_online_ms, sessions, latency_ms, method, probes, hits FROM devices ORDER BY ip_num, ip",
+             total_online_ms, sessions, latency_ms, method, open_ports, service_info, probes, hits \
+             FROM devices ORDER BY ip_num, ip",
         )?;
         let rows = stmt.query_map([], |row| {
-            let probes: i64 = row.get(11)?;
-            let hits: i64 = row.get(12)?;
+            let probes: i64 = row.get(13)?;
+            let hits: i64 = row.get(14)?;
+            let ports_raw: Option<String> = row.get(11)?;
+            let open_ports: Vec<u16> = ports_raw
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_default();
             Ok(DeviceDto {
                 ip: row.get(0)?,
                 mac: row.get(1)?,
@@ -554,6 +651,8 @@ impl Store {
                 sessions: row.get::<_, i64>(8)? as u32,
                 latency_ms: row.get(9)?,
                 method: row.get(10)?,
+                open_ports,
+                service_info: row.get(12)?,
                 probes: probes as u32,
                 hits: hits as u32,
                 availability: if probes > 0 {
@@ -1063,6 +1162,7 @@ mod tests {
             online,
             latency_ms: latency,
             method: "icmp",
+            open_ports: vec![80],
         }
     }
 
@@ -1084,14 +1184,26 @@ mod tests {
     fn sweep_writes_online_then_offline_with_elapsed_time() {
         let (store, path) = temp_store("transition");
         store
-            .apply_sweep(&[probe(true, 1.5)], &HashMap::new(), 1, 1_000)
+            .apply_sweep(
+                &[probe(true, 1.5)],
+                &HashMap::new(),
+                1,
+                1_000,
+                &HashSet::new(),
+            )
             .unwrap();
         let device = &store.list_devices().unwrap()[0];
         assert!(device.online);
         assert_eq!(device.sessions, 1);
 
         store
-            .apply_sweep(&[probe(false, 0.0)], &HashMap::new(), 1, 4_000)
+            .apply_sweep(
+                &[probe(false, 0.0)],
+                &HashMap::new(),
+                1,
+                4_000,
+                &HashSet::new(),
+            )
             .unwrap();
         let device = &store.list_devices().unwrap()[0];
         assert!(!device.online);
@@ -1101,10 +1213,75 @@ mod tests {
     }
 
     #[test]
+    fn fast_confirm_marks_offline_in_single_sweep() {
+        let (store, path) = temp_store("fast-confirm");
+        store
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                2,
+                1_000,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let mut confirmed = HashSet::new();
+        confirmed.insert("127.0.0.9".to_string());
+        let events = store
+            .apply_sweep(&[probe(false, 0.0)], &HashMap::new(), 2, 2_000, &confirmed)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "offline");
+        assert!(!store.list_devices().unwrap()[0].online);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn settle_ips_and_shutdown_close_online_sessions() {
+        let (store, path) = temp_store("settle");
+        store
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                2,
+                1_000,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let events = store.settle_ips(&["127.0.0.9".to_string()], 5_000).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(store.list_devices().unwrap()[0].total_online_ms, 4_000);
+        assert_eq!(
+            store.device_usage("127.0.0.9", 10).unwrap()[0].end_ts,
+            Some(5_000)
+        );
+
+        store
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                2,
+                6_000,
+                &HashSet::new(),
+            )
+            .unwrap();
+        store.close_stale_sessions(9_000).unwrap();
+        assert!(!store.list_devices().unwrap()[0].online);
+        // 停机时间不计入在线时长：仅结算到最后一次成功探测时刻
+        assert_eq!(store.list_devices().unwrap()[0].total_online_ms, 4_000);
+        cleanup(&path);
+    }
+
+    #[test]
     fn invalid_latency_is_clamped_to_zero() {
         let (store, path) = temp_store("latency");
         store
-            .apply_sweep(&[probe(true, f64::NAN)], &HashMap::new(), 1, 1_000)
+            .apply_sweep(
+                &[probe(true, f64::NAN)],
+                &HashMap::new(),
+                1,
+                1_000,
+                &HashSet::new(),
+            )
             .unwrap();
         let device = &store.list_devices().unwrap()[0];
         assert_eq!(device.latency_ms, Some(0.0));
@@ -1116,10 +1293,22 @@ mod tests {
     fn usage_segment_updates_in_place_and_closes_on_offline() {
         let (store, path) = temp_store("usage");
         store
-            .apply_sweep(&[probe(true, 1.0)], &HashMap::new(), 1, 1_000)
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                1,
+                1_000,
+                &HashSet::new(),
+            )
             .unwrap();
         store
-            .apply_sweep(&[probe(true, 1.0)], &HashMap::new(), 1, 2_000)
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                1,
+                2_000,
+                &HashSet::new(),
+            )
             .unwrap();
         let rows = store.device_usage("127.0.0.9", 10).unwrap();
         assert_eq!(rows.len(), 1, "长期在线只应保留一个使用区间");
@@ -1128,7 +1317,13 @@ mod tests {
         assert!(rows[0].end_ts.is_none());
 
         store
-            .apply_sweep(&[probe(false, 0.0)], &HashMap::new(), 1, 5_000)
+            .apply_sweep(
+                &[probe(false, 0.0)],
+                &HashMap::new(),
+                1,
+                5_000,
+                &HashSet::new(),
+            )
             .unwrap();
         let rows = store.device_usage("127.0.0.9", 10).unwrap();
         assert_eq!(rows.len(), 1);
@@ -1143,12 +1338,12 @@ mod tests {
         let mut first = HashMap::new();
         first.insert(ip, "AA:BB:CC:00:00:01".to_string());
         store
-            .apply_sweep(&[probe(true, 1.0)], &first, 1, 1_000)
+            .apply_sweep(&[probe(true, 1.0)], &first, 1, 1_000, &HashSet::new())
             .unwrap();
         let mut second = HashMap::new();
         second.insert(ip, "AA:BB:CC:00:00:02".to_string());
         store
-            .apply_sweep(&[probe(true, 1.0)], &second, 1, 2_000)
+            .apply_sweep(&[probe(true, 1.0)], &second, 1, 2_000, &HashSet::new())
             .unwrap();
         let rows = store.device_usage("127.0.0.9", 10).unwrap();
         assert_eq!(rows.len(), 2, "MAC 变化应切分使用区间");

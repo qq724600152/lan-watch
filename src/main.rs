@@ -1,6 +1,8 @@
 mod api;
+mod arp;
 mod auth;
 mod config;
+mod enrich;
 mod monitor;
 mod net;
 mod store;
@@ -62,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let state = AppState {
-        monitor,
+        monitor: monitor.clone(),
         auth,
         config_path: Arc::new(cli.config.clone()),
     };
@@ -82,6 +84,10 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     monitor_task.abort();
+    // 正常停止服务时把在线设备在退出时刻结算为离线，避免数据库停留在关机前的在线动态。
+    if let Err(err) = monitor.store.close_stale_sessions(store::now_ms()) {
+        tracing::warn!("退出时结算在线会话失败: {err}");
+    }
     tracing::info!("服务已退出");
     Ok(())
 }

@@ -197,7 +197,10 @@ code { background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 4px; 
 .bar-state.undiscovered { background: #232e46; }
 .bar-method.icmp { background: #1e9c73; }
 .bar-method.tcp { background: #40c9ff; }
+.bar-method.arp { background: #b388ff; }
 .bar-method.none { background: #1b2338; }
+.detail-extra { color: var(--muted); font-size: 12px; line-height: 1.7; margin: 6px 0 0; word-break: break-all; }
+.detail-extra b { color: var(--text); font-weight: 600; }
 .bar-activity.recent-offline { background: #ff9f43; }
 .bar-activity.recent-mac { background: #f5f7ff; }
 .bar-activity.none { background: #1b2338; }

@@ -66,6 +66,16 @@ pub struct Config {
     pub enable_icmp: bool,
     pub enable_tcp: bool,
     pub enable_arp: bool,
+    /// Linux 同网段主动 ARP 探测：即使 ICMP/TCP 被防火墙拦截也可判活并拿到 MAC
+    pub enable_arp_probe: bool,
+    /// 主动 ARP 等待回复的超时（毫秒）
+    pub arp_probe_timeout_ms: u64,
+    /// 在线设备失联时立即短超时复核，加速真实关机后的离线判定
+    pub fast_offline_confirm: bool,
+    /// 看门狗巡检在线设备的间隔（秒），与完整扫描间隔解耦
+    pub offline_check_secs: u64,
+    /// 首次上线时异步采集 HTTP/HTTPS 服务指纹（Server / 标题）与 mDNS/NBNS 主机名
+    pub enable_service_probe: bool,
 
     /// 连续失败多少轮后才判定离线（抗抖动）
     pub offline_threshold: u32,
@@ -95,6 +105,11 @@ impl Default for Config {
             enable_icmp: true,
             enable_tcp: true,
             enable_arp: true,
+            enable_arp_probe: true,
+            arp_probe_timeout_ms: 350,
+            fast_offline_confirm: true,
+            offline_check_secs: 2,
+            enable_service_probe: true,
             offline_threshold: 2,
             history_retention_days: 90,
             arp_refresh_every: 3,
@@ -212,6 +227,11 @@ impl Config {
             "enable_icmp" => self.enable_icmp.to_string(),
             "enable_tcp" => self.enable_tcp.to_string(),
             "enable_arp" => self.enable_arp.to_string(),
+            "enable_arp_probe" => self.enable_arp_probe.to_string(),
+            "arp_probe_timeout_ms" => self.arp_probe_timeout_ms.to_string(),
+            "fast_offline_confirm" => self.fast_offline_confirm.to_string(),
+            "offline_check_secs" => self.offline_check_secs.to_string(),
+            "enable_service_probe" => self.enable_service_probe.to_string(),
             _ => return None,
         })
     }
@@ -243,6 +263,8 @@ impl Config {
         self.offline_threshold = self.offline_threshold.clamp(1, 60);
         self.history_retention_days = self.history_retention_days.clamp(1, 3650);
         self.arp_refresh_every = self.arp_refresh_every.clamp(1, 3600);
+        self.arp_probe_timeout_ms = self.arp_probe_timeout_ms.clamp(80, 3000);
+        self.offline_check_secs = self.offline_check_secs.clamp(1, 60);
         self.trend_hours = self.trend_hours.clamp(1, 720);
         self.ports.retain(|p| *p != 0);
         self.ports.sort_unstable();
@@ -285,6 +307,11 @@ pub struct ConfigPatch {
     pub enable_icmp: Option<bool>,
     pub enable_tcp: Option<bool>,
     pub enable_arp: Option<bool>,
+    pub enable_arp_probe: Option<bool>,
+    pub arp_probe_timeout_ms: Option<u64>,
+    pub fast_offline_confirm: Option<bool>,
+    pub offline_check_secs: Option<u64>,
+    pub enable_service_probe: Option<bool>,
     pub offline_threshold: Option<u32>,
     pub history_retention_days: Option<u32>,
     pub trend_hours: Option<u32>,
@@ -309,6 +336,11 @@ impl ConfigPatch {
         maybe!(enable_icmp);
         maybe!(enable_tcp);
         maybe!(enable_arp);
+        maybe!(enable_arp_probe);
+        maybe!(arp_probe_timeout_ms);
+        maybe!(fast_offline_confirm);
+        maybe!(offline_check_secs);
+        maybe!(enable_service_probe);
         maybe!(offline_threshold);
         maybe!(history_retention_days);
         maybe!(trend_hours);
@@ -334,6 +366,11 @@ impl ConfigPatch {
         present!(enable_icmp);
         present!(enable_tcp);
         present!(enable_arp);
+        present!(enable_arp_probe);
+        present!(arp_probe_timeout_ms);
+        present!(fast_offline_confirm);
+        present!(offline_check_secs);
+        present!(enable_service_probe);
         present!(offline_threshold);
         present!(history_retention_days);
         present!(trend_hours);
@@ -503,6 +540,23 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn new_probe_options_default_and_validate() {
+        let mut cfg = Config {
+            arp_probe_timeout_ms: 0,
+            ..Default::default()
+        };
+        assert!(cfg.enable_arp_probe);
+        assert!(cfg.fast_offline_confirm);
+        assert!(cfg.enable_service_probe);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.arp_probe_timeout_ms, 80);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.arp_probe_timeout_ms, 80);
+        assert_eq!(parsed.enable_arp_probe, cfg.enable_arp_probe);
     }
 
     #[test]

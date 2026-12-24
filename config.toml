@@ -82,8 +82,26 @@ enable_icmp = true
 # TCP 端口探测开关。与 enable_icmp 不能同时为 false
 enable_tcp = true
 
-# 定期读取系统 ARP 缓存（arp -a）补全 MAC 地址，不参与在线判定
+# 定期读取系统 ARP 缓存（arp -a / /proc/net/arp）补全 MAC 地址，不参与在线判定
 enable_arp = true
+
+# Linux 同网段主动 ARP 探测（需 raw socket 权限，飞牛 FPK 以 root 运行）：
+# 即使目标禁用 ICMP 且未开放 TCP 端口，也能凭 ARP 回复判活并拿到真实 MAC；
+# 仅向本机同二层网段的 IP 发送，避免跨网段代理 ARP 误判。无权限时自动跳过。
+enable_arp_probe = true
+arp_probe_timeout_ms = 350
+
+# 在线设备本轮失联时立即短超时复核两次：既抗单轮丢包误报，
+# 又能在设备真实关机数秒内判定离线，不必等满 offline_threshold 个长扫描周期。
+fast_offline_confirm = true
+
+# 看门狗巡检在线设备的间隔（秒）：与完整扫描间隔解耦，
+# 即使 scan_interval_secs 设得很大，设备关机也能在数秒内被发现。
+offline_check_secs = 2
+
+# 设备新上线时异步补充探查：HTTP/HTTPS 服务指纹（状态/Server/标题）、
+# mDNS / NetBIOS 主机名与 TCP 命中端口明细，不阻塞主扫描周期。
+enable_service_probe = true
 
 # 连续失败多少轮才判定离线。抗抖动：值越大越不容易因偶发丢包误报离线；
 # 例如间隔 10 秒 + 阈值 3 = 约 30 秒持续失联才记为离线。

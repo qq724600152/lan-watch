@@ -42,7 +42,7 @@
       <div class="card-head grid-head">
         <div>
           <h2>IP 网格总览 · 实时状态</h2>
-          <span class="hint">每格 = 网段内一个 IP，三条竖条独立显示：① 状态 绿=在线 / 红=离线 / 灰=未发现　② 方式 青绿=ICMP / 蓝=TCP　③ 近期 橙=刚离线 30 分钟内 / 白=48 小时内 MAC/设备变化；悬浮看详情，点击看历史</span>
+          <span class="hint">每格 = 网段内一个 IP，三条竖条独立显示：① 状态 绿=在线 / 红=离线 / 灰=未发现　② 方式 青绿=ICMP / 蓝=TCP / 紫=主动ARP　③ 近期 橙=刚离线 30 分钟内 / 白=48 小时内 MAC/设备变化；悬浮看详情，点击看历史</span>
         </div>
         <div class="filters">
           <select id="grid-cols" title="每行格子数">
@@ -173,6 +173,17 @@
         </div>
         <div class="form-row">
           <label><input type="checkbox" name="enable_arp"> 启用 ARP 补全 MAC</label>
+          <label><input type="checkbox" name="enable_arp_probe"> Linux 主动 ARP 探测</label>
+        </div>
+        <div class="form-row">
+          <label><input type="checkbox" name="fast_offline_confirm"> 失联即时复核加速离线</label>
+          <label><input type="checkbox" name="enable_service_probe"> HTTP / mDNS 服务探查</label>
+        </div>
+        <div class="form-row">
+          <label>主动 ARP 等待（ms）<input type="number" name="arp_probe_timeout_ms" min="80" max="3000"></label>
+          <label>离线看门狗巡检（秒）<input type="number" name="offline_check_secs" min="1" max="60"></label>
+        </div>
+        <div class="form-row">
           <label>趋势时长（小时）<input type="number" name="trend_hours" min="1" max="720"></label>
         </div>
         <label>历史保留天数<input type="number" name="history_retention_days" min="1" max="3650"></label>

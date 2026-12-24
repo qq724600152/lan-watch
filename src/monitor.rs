@@ -1,8 +1,10 @@
+use crate::arp;
 use crate::auth::Auth;
 use crate::config::Config;
+use crate::enrich;
 use crate::net::{
-    ProbeSettings, Prober, cidr_hosts, detect_subnets, expand_targets, ip_in_cidr, read_arp_cache,
-    reverse_hostname,
+    ProbeResult, ProbeSettings, Prober, cidr_hosts, detect_subnets, expand_targets, ip_in_cidr,
+    read_arp_cache, reverse_hostname,
 };
 use crate::store::{
     EventDto, PruneStats, RECENT_OFFLINE_MS, StatsDto, Store, StoreCounts, TrendDto, now_ms,
@@ -14,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
-use tokio::sync::{Notify, RwLock, broadcast, mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanInfo {
@@ -162,7 +164,7 @@ impl Monitor {
             detected.join(", ")
         );
 
-        let prober = Prober::new();
+        let prober = Arc::new(Prober::new());
         let icmp_available = prober.icmp_capable();
         {
             let mut info = self.scan.write().await;
@@ -178,7 +180,7 @@ impl Monitor {
         let mut last_prune_attempt: i64 = 0;
         let mut cycle: u64 = 0;
 
-        loop {
+        'scan: loop {
             let cfg = self.config.read().await.clone();
             let effective = cfg.subnets.clone();
             if effective != active_subnets {
@@ -217,35 +219,168 @@ impl Monitor {
                 }
             }
 
-            if cfg.enable_arp && (arp_counter >= cfg.arp_refresh_every || cycle == 0) {
-                arp = read_arp_cache().await;
+            let started = Instant::now();
+            let settings = ProbeSettings::from_config(&cfg);
+            let (chunk_tx, mut chunk_rx) = mpsc::unbounded_channel::<Vec<ProbeResult>>();
+            {
+                let prober = prober.clone();
+                let targets = targets.clone();
+                let settings = settings.clone();
+                tokio::spawn(async move {
+                    prober.sweep_to(&targets, &settings, 32, chunk_tx).await;
+                });
+            }
+
+            // 被动 ARP 缓存 + Linux 同网段主动 ARP 并行执行，不增加扫描周期耗时。
+            let do_passive_arp =
+                cfg.enable_arp && (arp_counter >= cfg.arp_refresh_every || cycle == 0);
+            let do_active_arp = settings.enable_arp_probe;
+            let arp_timeout = settings.arp_probe_timeout_ms;
+            let mut arp_fut = Box::pin(async {
+                let passive = if do_passive_arp {
+                    read_arp_cache().await
+                } else {
+                    HashMap::new()
+                };
+                let active = if do_active_arp {
+                    arp::active_arp_probe(&targets, arp_timeout).await
+                } else {
+                    HashMap::new()
+                };
+                (passive, active)
+            });
+            // 边 ARP 边消费首批探测结果，确保大网段下状态持续更新。
+            let mut first_chunks: Vec<Vec<ProbeResult>> = Vec::new();
+            let arp_result = loop {
+                tokio::select! {
+                    result = &mut arp_fut => break result,
+                    chunk = chunk_rx.recv() => {
+                        if let Some(chunk) = chunk {
+                            first_chunks.push(chunk);
+                        } else {
+                            break arp_fut.await;
+                        }
+                    }
+                }
+            };
+            let (passive_arp, active_arp) = arp_result;
+            if !passive_arp.is_empty() {
+                arp = passive_arp;
                 arp_counter = 0;
                 tracing::debug!("ARP 缓存刷新，识别 {} 个 MAC 地址", arp.len());
             }
             arp_counter += 1;
+            for (ip, mac) in &active_arp {
+                arp.insert(*ip, mac.clone());
+            }
 
-            let started = Instant::now();
-            let settings = ProbeSettings::from_config(&cfg);
-            let results = prober.sweep(&targets, &settings).await;
-            let duration = started.elapsed().as_millis() as u64;
-            let ts = now_ms();
-
-            // 单轮数据库写入失败不应终结整个长稳进程：记录日志并退避后继续下一轮。
-            let events = match self
-                .store
-                .apply_sweep(&results, &arp, cfg.offline_threshold, ts)
-            {
-                Ok(events) => events,
+            let mut online_ips = match self.store.online_ips() {
+                Ok(ips) => ips,
                 Err(err) => {
-                    tracing::error!("本轮写入失败，10 秒后重试: {err:#}");
+                    tracing::error!("读取在线设备失败，10 秒后重试: {err:#}");
                     tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
                         _ = self.shutdown.notified() => break,
                     }
                     continue;
                 }
             };
-            self.resolve_new_hostnames(&events).await;
+            let mut seen_ips: HashSet<String> = HashSet::new();
+            let mut online_seen: HashSet<IpAddr> = HashSet::new();
+            let mut events: Vec<EventDto> = Vec::new();
+            let mut ts = now_ms();
+            let mut last_push = Instant::now() - Duration::from_millis(500);
+            let mut write_failed = false;
+
+            let mut chunks = Box::pin(futures::stream::iter(first_chunks).chain(
+                futures::stream::unfold(chunk_rx, |mut rx| async move {
+                    rx.recv().await.map(|chunk| (chunk, rx))
+                }),
+            ));
+            while let Some(chunk) = chunks.next().await {
+                match self
+                    .apply_chunk(
+                        &prober,
+                        chunk,
+                        &arp,
+                        &settings,
+                        &cfg,
+                        &mut online_ips,
+                        &mut seen_ips,
+                        &mut online_seen,
+                        &mut events,
+                        &mut ts,
+                        &mut last_push,
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(err) => {
+                        tracing::error!("本轮写入失败，10 秒后重试: {err:#}");
+                        write_failed = true;
+                        break;
+                    }
+                }
+            }
+
+            if write_failed {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    _ = self.shutdown.notified() => break,
+                }
+                continue;
+            }
+
+            // 主动 ARP 判活的设备即使 ICMP/TCP 全被拦截也视为在线。
+            let arp_only: Vec<ProbeResult> = active_arp
+                .keys()
+                .filter(|ip| !online_seen.contains(ip))
+                .map(|ip| ProbeResult {
+                    ip: *ip,
+                    online: true,
+                    latency_ms: 0.0,
+                    method: "arp",
+                    open_ports: Vec::new(),
+                })
+                .collect();
+            if !arp_only.is_empty()
+                && let Err(err) = self
+                    .apply_chunk(
+                        &prober,
+                        arp_only,
+                        &arp,
+                        &settings,
+                        &cfg,
+                        &mut online_ips,
+                        &mut seen_ips,
+                        &mut online_seen,
+                        &mut events,
+                        &mut ts,
+                        &mut last_push,
+                    )
+                    .await
+            {
+                tracing::warn!("主动 ARP 结果写入失败: {err}");
+            }
+
+            // 网段变更/排除 IP 后不再被扫描的设备，及时结算在线会话，避免永远停留在关机前状态。
+            let stale: Vec<String> = online_ips.difference(&seen_ips).cloned().collect();
+            if !stale.is_empty() {
+                match self.store.settle_ips(&stale, now_ms()) {
+                    Ok(settled) => {
+                        tracing::info!("结算 {} 台脱离扫描范围设备的在线会话", settled.len());
+                        events.extend(settled);
+                    }
+                    Err(err) => tracing::warn!("结算陈旧在线会话失败: {err}"),
+                }
+            }
+
+            let duration = started.elapsed().as_millis() as u64;
+            let ts = now_ms();
+            self.broadcast_snapshot().await;
+            if !events.is_empty() {
+                let _ = self.tx.send(WsMessage::Events { data: events });
+            }
 
             // 按时间触发清理（最多间隔 10 分钟），避免扫描间隔很大时
             // 每 60 轮才清理一次导致保留期被拉长（例如间隔 1 小时 = 60 小时才清）。
@@ -276,34 +411,261 @@ impl Monitor {
             self.cycles.store(cycle, Ordering::Relaxed);
 
             tracing::debug!(
-                "第 {} 轮扫描完成: {} IP / {} 在线 / {} ms",
+                "第 {} 轮扫描完成: {} IP / {} ms",
                 cycle,
-                results.len(),
-                results.iter().filter(|r| r.online).count(),
+                seen_ips.len(),
                 duration
             );
 
-            match self.snapshot().await {
-                Ok(snapshot) => {
-                    let _ = self.tx.send(WsMessage::Snapshot {
-                        data: Box::new(snapshot),
-                    });
+            // 等待下一轮完整扫描期间，按秒级看门狗巡检在线设备，
+            // 使关机离线判定不受长扫描间隔影响。
+            let interval = Duration::from_secs(cfg.scan_interval_secs);
+            let wait_started = Instant::now();
+            let watchdog_interval = Duration::from_secs(cfg.offline_check_secs);
+            loop {
+                if wait_started.elapsed() >= interval {
+                    break;
                 }
-                Err(err) => tracing::warn!("本轮快照生成失败，保留上一轮视图: {err:#}"),
-            }
-            if !events.is_empty() {
-                let _ = self.tx.send(WsMessage::Events { data: events });
-            }
-
-            let interval = tokio::time::Duration::from_secs(cfg.scan_interval_secs);
-            tokio::select! {
-                _ = tokio::time::sleep(interval) => {}
-                Some(_) = trigger.recv() => tracing::info!("收到手动扫描请求"),
-                _ = self.shutdown.notified() => break,
+                let remaining = interval.saturating_sub(wait_started.elapsed());
+                tokio::select! {
+                    _ = tokio::time::sleep(remaining.min(watchdog_interval)) => {
+                        if cfg.fast_offline_confirm && !online_ips.is_empty() {
+                            self.watchdog_check(
+                                &prober,
+                                &settings,
+                                &arp,
+                                &cfg,
+                                &mut online_ips,
+                                &mut last_push,
+                            ).await;
+                        }
+                    }
+                    Some(_) = trigger.recv() => {
+                        tracing::info!("收到手动扫描请求");
+                        break;
+                    }
+                    _ = self.shutdown.notified() => break 'scan,
+                }
             }
         }
         tracing::info!("监控循环已停止");
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_chunk(
+        &self,
+        prober: &Arc<Prober>,
+        chunk: Vec<ProbeResult>,
+        arp: &HashMap<IpAddr, String>,
+        settings: &ProbeSettings,
+        cfg: &Config,
+        online_ips: &mut HashSet<String>,
+        seen_ips: &mut HashSet<String>,
+        online_seen: &mut HashSet<IpAddr>,
+        events_out: &mut Vec<EventDto>,
+        ts: &mut i64,
+        last_push: &mut Instant,
+    ) -> anyhow::Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        *ts = now_ms();
+        for result in &chunk {
+            seen_ips.insert(result.ip.to_string());
+            if result.online {
+                online_seen.insert(result.ip);
+            }
+        }
+
+        // 在线设备本轮失联：短超时连续复核两次，避免单轮丢包误报，
+        // 但真实关机会在当轮即计入足够失败次数并判离线。
+        let confirmed = if cfg.fast_offline_confirm {
+            let candidates: Vec<IpAddr> = chunk
+                .iter()
+                .filter(|r| !r.online && online_ips.contains(&r.ip.to_string()))
+                .map(|r| r.ip)
+                .collect();
+            self.confirm_failures(prober, settings, candidates).await
+        } else {
+            HashSet::new()
+        };
+
+        let events = self
+            .store
+            .apply_sweep(&chunk, arp, cfg.offline_threshold, *ts, &confirmed)?;
+        for event in &events {
+            match event.kind.as_str() {
+                "online" => {
+                    online_ips.insert(event.ip.clone());
+                }
+                "offline" => {
+                    online_ips.remove(&event.ip);
+                }
+                _ => {}
+            }
+        }
+        if cfg.enable_service_probe {
+            self.enrich_online(&events, &chunk);
+        } else {
+            self.resolve_new_hostnames(&events).await;
+        }
+        events_out.extend(events);
+
+        if last_push.elapsed() >= Duration::from_millis(400) {
+            *last_push = Instant::now();
+            self.broadcast_snapshot().await;
+        }
+        Ok(())
+    }
+
+    /// 对可疑失联 IP 连续做两次短超时复核；两次都失败才确认为真正失联。
+    async fn confirm_failures(
+        &self,
+        prober: &Arc<Prober>,
+        settings: &ProbeSettings,
+        candidates: Vec<IpAddr>,
+    ) -> HashSet<String> {
+        let mut confirmed = HashSet::new();
+        for ip in candidates {
+            let first = prober.probe_fast(ip, settings).await;
+            if !first.online {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let second = prober.probe_fast(ip, settings).await;
+                if !second.online {
+                    confirmed.insert(ip.to_string());
+                }
+            }
+        }
+        confirmed
+    }
+
+    /// 在线设备看门狗：按秒级巡检当前在线 IP，与完整扫描间隔解耦。
+    /// 避免大网段或长扫描间隔下，设备关机后要等下一轮完整扫描才被发现。
+    async fn watchdog_check(
+        &self,
+        prober: &Arc<Prober>,
+        settings: &ProbeSettings,
+        arp: &HashMap<IpAddr, String>,
+        cfg: &Config,
+        online_ips: &mut HashSet<String>,
+        last_push: &mut Instant,
+    ) {
+        let candidates: Vec<IpAddr> = online_ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let limit = settings.concurrency.clamp(1, 256);
+        let semaphore = Arc::new(Semaphore::new(limit));
+        let failed: Vec<IpAddr> = futures::stream::iter(candidates)
+            .map(|ip| {
+                let sem = semaphore.clone();
+                async move {
+                    let _permit = sem.acquire().await.ok()?;
+                    let result = prober.probe_fast(ip, settings).await;
+                    if result.online { None } else { Some(ip) }
+                }
+            })
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        if failed.is_empty() {
+            return;
+        }
+        let confirmed = self.confirm_failures(prober, settings, failed).await;
+        if confirmed.is_empty() {
+            return;
+        }
+        let results: Vec<ProbeResult> = confirmed
+            .iter()
+            .filter_map(|ip| {
+                ip.parse::<IpAddr>().ok().map(|addr| ProbeResult {
+                    ip: addr,
+                    online: false,
+                    latency_ms: 0.0,
+                    method: "none",
+                    open_ports: Vec::new(),
+                })
+            })
+            .collect();
+        match self
+            .store
+            .apply_sweep(&results, arp, cfg.offline_threshold, now_ms(), &confirmed)
+        {
+            Ok(events) => {
+                for ip in &confirmed {
+                    online_ips.remove(ip);
+                }
+                if !events.is_empty() {
+                    tracing::info!("看门狗判定 {} 台设备离线", events.len());
+                    let _ = self.tx.send(WsMessage::Events { data: events });
+                    if last_push.elapsed() >= Duration::from_millis(300) {
+                        *last_push = Instant::now();
+                        self.broadcast_snapshot().await;
+                    }
+                }
+            }
+            Err(err) => tracing::warn!("看门狗写入失败: {err}"),
+        }
+    }
+
+    async fn broadcast_snapshot(&self) {
+        match self.snapshot().await {
+            Ok(snapshot) => {
+                let _ = self.tx.send(WsMessage::Snapshot {
+                    data: Box::new(snapshot),
+                });
+            }
+            Err(err) => tracing::warn!("本轮快照生成失败，保留上一轮视图: {err:#}"),
+        }
+    }
+
+    /// 新上线设备异步补充 HTTP 服务指纹、mDNS / NetBIOS 主机名与反向 DNS。
+    fn enrich_online(&self, events: &[EventDto], chunk: &[ProbeResult]) {
+        let ips: Vec<String> = events
+            .iter()
+            .filter(|e| e.kind == "online")
+            .map(|e| e.ip.clone())
+            .collect();
+        if ips.is_empty() {
+            return;
+        }
+        let port_map: HashMap<String, Vec<u16>> = chunk
+            .iter()
+            .map(|r| (r.ip.to_string(), r.open_ports.clone()))
+            .collect();
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            futures::stream::iter(ips)
+                .map(|ip| {
+                    let store = store.clone();
+                    let ports = port_map.get(&ip).cloned().unwrap_or_default();
+                    async move {
+                        let addr: IpAddr = ip.parse().ok()?;
+                        let service = enrich::http_fingerprint(addr, &ports).await;
+                        if let Some(info) = service {
+                            let _ = store.set_service_info(&ip, &info);
+                        }
+                        let mut hostname = enrich::mdns_hostname(addr).await;
+                        if hostname.is_none() {
+                            hostname = enrich::nbns_hostname(addr).await;
+                        }
+                        if hostname.is_none() {
+                            hostname = reverse_hostname(addr).await;
+                        }
+                        if let Some(name) = hostname {
+                            let _ = store.set_hostname(&ip, &name);
+                        }
+                        Some(())
+                    }
+                })
+                .buffer_unordered(8)
+                .collect::<Vec<_>>()
+                .await;
+        });
     }
 
     async fn resolve_new_hostnames(&self, events: &[EventDto]) {
