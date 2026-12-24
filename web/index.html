@@ -64,6 +64,27 @@
       <div class="ip-grid" id="ip-grid"></div>
     </section>
 
+    <section class="card access-card">
+      <div class="card-head access-head">
+        <div>
+          <h2>接入类型 · LAN / 疑似 WiFi</h2>
+          <span class="hint">同一 MAC 合并在线区间后按所选滚动窗口判定；默认最近 24 小时，可切换 30 分钟 / 1 小时 / 24 小时 / 7 天</span>
+        </div>
+        <div class="filters">
+          <select id="access-range" title="统计窗口">
+            <option value="30">最近 30 分钟</option>
+            <option value="60">最近 1 小时</option>
+            <option value="1440" selected>最近 24 小时</option>
+            <option value="10080">最近 7 天</option>
+          </select>
+          <button class="btn" id="access-refresh">刷新</button>
+        </div>
+      </div>
+      <div class="access-summary" id="access-summary"></div>
+      <div class="access-list" id="access-list"><div class="empty">等待接入分类数据…</div></div>
+      <div class="access-foot" id="access-foot"></div>
+    </section>
+
     <section class="grid-charts">
       <div class="card">
         <div class="card-head"><h2>在线状态分布</h2><span class="hint">实时</span></div>
@@ -165,7 +186,7 @@
           <label>ICMP 超时（ms）<input type="number" name="icmp_timeout_ms" min="20" max="10000"></label>
         </div>
         <label>并发探测数<input type="number" name="concurrency" min="1" max="4096"></label>
-        <label>离线判定阈值（连续失败轮数）<input type="number" name="offline_threshold" min="1" max="60"></label>
+        <label>离线判定阈值（连续失败轮数，每轮 = 扫描间隔）<input type="number" name="offline_threshold" min="1" max="60"></label>
         <label>TCP 探测端口（逗号分隔）<input type="text" name="ports" placeholder="80,443,445,22"></label>
         <div class="form-row">
           <label><input type="checkbox" name="enable_icmp"> 启用 ICMP 探测</label>
@@ -175,6 +196,7 @@
           <label><input type="checkbox" name="enable_arp"> 启用 ARP 补全 MAC</label>
           <label><input type="checkbox" name="enable_arp_probe"> Linux 主动 ARP 探测</label>
         </div>
+        <label class="inline-check"><input type="checkbox" name="arp_probe_mark_online"> 仅 ARP 回复也算在线（默认关，代理 ARP 会造成假在线）</label>
         <div class="form-row">
           <label><input type="checkbox" name="fast_offline_confirm"> 失联即时复核加速离线</label>
           <label><input type="checkbox" name="enable_service_probe"> HTTP / mDNS 服务探查</label>
@@ -183,10 +205,30 @@
           <label>主动 ARP 等待（ms）<input type="number" name="arp_probe_timeout_ms" min="80" max="3000"></label>
           <label>离线看门狗巡检（秒）<input type="number" name="offline_check_secs" min="1" max="60"></label>
         </div>
+        <h3 class="drawer-section">接入类型阈值（均基于所选统计窗口，默认最近 24 小时）</h3>
+        <label>接入类型统计窗口
+          <select name="access_window_minutes">
+            <option value="30">最近 30 分钟</option>
+            <option value="60">最近 1 小时</option>
+            <option value="1440">最近 24 小时</option>
+            <option value="10080">最近 7 天</option>
+          </select>
+        </label>
+        <div class="form-row">
+          <label>LAN 在线率下限（%）<input type="number" name="lan_online_rate_min" min="50" max="100" step="1"></label>
+          <label>短会话阈值（秒）<input type="number" name="short_session_secs" min="30" max="3600"></label>
+        </div>
+        <div class="form-row">
+          <label>疑似 WiFi 上线次数下限<input type="number" name="wifi_min_online_events" min="1" max="1000"></label>
+          <label>疑似 WiFi 短会话下限<input type="number" name="wifi_min_short_sessions" min="1" max="1000"></label>
+        </div>
         <div class="form-row">
           <label>趋势时长（小时）<input type="number" name="trend_hours" min="1" max="720"></label>
         </div>
         <label>历史保留天数<input type="number" name="history_retention_days" min="1" max="3650"></label>
+        <div class="threshold-note">
+          <b>阈值时间基准：</b>单次探测超时 / 看门狗巡检（秒、毫秒）为实时值；<code>offline_threshold</code> 与 <code>arp_refresh_every</code> 按「扫描轮次」；网格近期橙条按「刚离线 30 分钟内」、白条按「48 小时内 MAC 变化」；坐席占用图 80% 分界与趋势图按各自所选时段；LAN/WiFi 阈值按上方所选滚动窗口（默认最近 24 小时）；数据保留按天（默认 90 天）。
+        </div>
         <div class="drawer-actions">
           <button type="button" class="btn" data-close="config-overlay">取消</button>
           <button type="submit" class="btn btn-primary">保存并生效</button>

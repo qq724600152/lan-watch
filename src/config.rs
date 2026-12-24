@@ -47,7 +47,7 @@ pub struct Config {
     /// SQLite 数据库存放目录
     pub data_dir: PathBuf,
 
-    /// 待扫描网段，留空则自动检测本机所有 IPv4 网段
+    /// 待扫描网段，留空则不扫描（Web 参数抽屉展示本机网卡段仅作参考）
     pub subnets: Vec<String>,
     /// 从扫描列表中排除的 IP
     pub exclude_ips: Vec<String>,
@@ -66,8 +66,10 @@ pub struct Config {
     pub enable_icmp: bool,
     pub enable_tcp: bool,
     pub enable_arp: bool,
-    /// Linux 同网段主动 ARP 探测：即使 ICMP/TCP 被防火墙拦截也可判活并拿到 MAC
+    /// Linux 同网段主动 ARP 探测：补齐 MAC 与辅助发现
     pub enable_arp_probe: bool,
+    /// 是否允许「仅 ARP 有回复」单独判在线；默认关闭以避免代理 ARP / 虚拟交换机误报
+    pub arp_probe_mark_online: bool,
     /// 主动 ARP 等待回复的超时（毫秒）
     pub arp_probe_timeout_ms: u64,
     /// 在线设备失联时立即短超时复核，加速真实关机后的离线判定
@@ -76,6 +78,17 @@ pub struct Config {
     pub offline_check_secs: u64,
     /// 首次上线时异步采集 HTTP/HTTPS 服务指纹（Server / 标题）与 mDNS/NBNS 主机名
     pub enable_service_probe: bool,
+
+    /// 接入类型判定窗口（分钟）：30 / 60 / 1440 / 10080，默认 1440=最近 24 小时
+    pub access_window_minutes: u32,
+    /// LAN 接入：所选窗口内在线时长占比 ≥ 该值（默认 90%）
+    pub lan_online_rate_min: f64,
+    /// 疑似 WiFi 接入：所选窗口内上线次数 ≥ 该值（默认 3 次）
+    pub wifi_min_online_events: u32,
+    /// 短会话判定（秒）：所选窗口内持续短于该值的在线会话算一次抖动
+    pub short_session_secs: u64,
+    /// 疑似 WiFi 接入：所选窗口内短会话数 ≥ 该值（默认 3 次）
+    pub wifi_min_short_sessions: u32,
 
     /// 连续失败多少轮后才判定离线（抗抖动）
     pub offline_threshold: u32,
@@ -106,10 +119,16 @@ impl Default for Config {
             enable_tcp: true,
             enable_arp: true,
             enable_arp_probe: true,
+            arp_probe_mark_online: false,
             arp_probe_timeout_ms: 350,
             fast_offline_confirm: true,
             offline_check_secs: 2,
             enable_service_probe: true,
+            access_window_minutes: 1440,
+            lan_online_rate_min: 0.90,
+            wifi_min_online_events: 3,
+            short_session_secs: 600,
+            wifi_min_short_sessions: 3,
             offline_threshold: 2,
             history_retention_days: 90,
             arp_refresh_every: 3,
@@ -228,6 +247,12 @@ impl Config {
             "enable_tcp" => self.enable_tcp.to_string(),
             "enable_arp" => self.enable_arp.to_string(),
             "enable_arp_probe" => self.enable_arp_probe.to_string(),
+            "arp_probe_mark_online" => self.arp_probe_mark_online.to_string(),
+            "access_window_minutes" => self.access_window_minutes.to_string(),
+            "lan_online_rate_min" => self.lan_online_rate_min.to_string(),
+            "wifi_min_online_events" => self.wifi_min_online_events.to_string(),
+            "short_session_secs" => self.short_session_secs.to_string(),
+            "wifi_min_short_sessions" => self.wifi_min_short_sessions.to_string(),
             "arp_probe_timeout_ms" => self.arp_probe_timeout_ms.to_string(),
             "fast_offline_confirm" => self.fast_offline_confirm.to_string(),
             "offline_check_secs" => self.offline_check_secs.to_string(),
@@ -265,6 +290,11 @@ impl Config {
         self.arp_refresh_every = self.arp_refresh_every.clamp(1, 3600);
         self.arp_probe_timeout_ms = self.arp_probe_timeout_ms.clamp(80, 3000);
         self.offline_check_secs = self.offline_check_secs.clamp(1, 60);
+        self.access_window_minutes = self.access_window_minutes.clamp(30, 10_080);
+        self.lan_online_rate_min = self.lan_online_rate_min.clamp(0.5, 1.0);
+        self.wifi_min_online_events = self.wifi_min_online_events.clamp(1, 1000);
+        self.short_session_secs = self.short_session_secs.clamp(30, 3600);
+        self.wifi_min_short_sessions = self.wifi_min_short_sessions.clamp(1, 1000);
         self.trend_hours = self.trend_hours.clamp(1, 720);
         self.ports.retain(|p| *p != 0);
         self.ports.sort_unstable();
@@ -308,7 +338,13 @@ pub struct ConfigPatch {
     pub enable_tcp: Option<bool>,
     pub enable_arp: Option<bool>,
     pub enable_arp_probe: Option<bool>,
+    pub arp_probe_mark_online: Option<bool>,
     pub arp_probe_timeout_ms: Option<u64>,
+    pub access_window_minutes: Option<u32>,
+    pub lan_online_rate_min: Option<f64>,
+    pub wifi_min_online_events: Option<u32>,
+    pub short_session_secs: Option<u64>,
+    pub wifi_min_short_sessions: Option<u32>,
     pub fast_offline_confirm: Option<bool>,
     pub offline_check_secs: Option<u64>,
     pub enable_service_probe: Option<bool>,
@@ -337,7 +373,13 @@ impl ConfigPatch {
         maybe!(enable_tcp);
         maybe!(enable_arp);
         maybe!(enable_arp_probe);
+        maybe!(arp_probe_mark_online);
         maybe!(arp_probe_timeout_ms);
+        maybe!(access_window_minutes);
+        maybe!(lan_online_rate_min);
+        maybe!(wifi_min_online_events);
+        maybe!(short_session_secs);
+        maybe!(wifi_min_short_sessions);
         maybe!(fast_offline_confirm);
         maybe!(offline_check_secs);
         maybe!(enable_service_probe);
@@ -367,7 +409,13 @@ impl ConfigPatch {
         present!(enable_tcp);
         present!(enable_arp);
         present!(enable_arp_probe);
+        present!(arp_probe_mark_online);
         present!(arp_probe_timeout_ms);
+        present!(access_window_minutes);
+        present!(lan_online_rate_min);
+        present!(wifi_min_online_events);
+        present!(short_session_secs);
+        present!(wifi_min_short_sessions);
         present!(fast_offline_confirm);
         present!(offline_check_secs);
         present!(enable_service_probe);

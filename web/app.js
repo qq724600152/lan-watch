@@ -14,6 +14,8 @@
   let currentDomain = 'all';
   let occupancy = null;
   let occupancyLoading = false;
+  let access = null;
+  let accessLoading = false;
   let appStarted = false;
   let authRequired = false;
   let pollTimer = null;
@@ -103,6 +105,18 @@
   }
 
   // 同一排内的纵向微抖动，避免在线率接近的 IP 完全重叠；按 IP 稳定哈希，刷新不跳动。
+  // 接入类型：默认按最近 24 小时滚动窗口，由后端按合并后的同 MAC 在线区间计算。
+  const ACCESS_LABELS = { lan: 'LAN 接入', wifi: '疑似 WiFi 接入', unknown: '样本不足' };
+  function accessInfoForMac(mac) {
+    if (!mac || !access?.by_mac) return null;
+    return access.by_mac[String(mac).toUpperCase()] || null;
+  }
+  function accessBadgeHtml(mac) {
+    const info = accessInfoForMac(mac);
+    if (!info) return '';
+    return `<span class="access-badge ${esc(info.kind)}" title="${esc(info.reason)}">${esc(ACCESS_LABELS[info.kind] || info.kind)}</span>`;
+  }
+
   function bandJitter(ip) {
     let hash = 2166136261;
     for (const ch of String(ip)) {
@@ -268,7 +282,7 @@
     $('device-tbody').innerHTML = rows.map((d) => `
       <tr data-ip="${esc(d.ip)}">
         <td class="mono">${esc(d.ip)}</td>
-        <td class="mono">${esc(d.mac || '--')}</td>
+        <td class="mono">${esc(d.mac || '--')} ${accessBadgeHtml(d.mac)}</td>
         <td>${esc(d.hostname || '--')}</td>
         <td><span class="status ${d.online ? 'on' : 'off'}">${d.online ? '在线' : '离线'}</span></td>
         <td class="mono">${esc(fmtLatency(d.latency_ms))}</td>
@@ -301,7 +315,11 @@
       <div class="row"><span>所属域</span><b>${esc(domain.name)}</b></div>
       <div class="row"><span>近期标记</span><b>${activity}</b></div>
       <div class="row"><span>主机名</span><b>${esc(slot.hostname || '--')}</b></div>
-      <div class="row"><span>MAC</span><b>${esc(slot.mac || '--')}</b></div>
+      <div class="row"><span>MAC</span><b>${esc(slot.mac || '--')} ${accessBadgeHtml(slot.mac)}</b></div>
+      ${(() => {
+        const info = accessInfoForMac(slot.mac);
+        return info ? `<div class="row"><span>接入判定</span><b>${esc(info.reason)}</b></div>` : '';
+      })()}
       <div class="row"><span>延迟 / 方式</span><b>${esc(fmtLatency(slot.latency_ms))} / ${method}</b></div>
       <div class="row"><span>累计在线</span><b>${esc(fmtDuration(slot.total_online_ms))}</b></div>
       <div class="row"><span>可用率 / 上线</span><b>${(slot.availability * 100).toFixed(1)}% / ${slot.sessions}</b></div>
@@ -476,10 +494,16 @@
     form.elements.enable_tcp.checked = config.enable_tcp;
     form.elements.enable_arp.checked = config.enable_arp;
     form.elements.enable_arp_probe.checked = !!config.enable_arp_probe;
+    form.elements.arp_probe_mark_online.checked = !!config.arp_probe_mark_online;
     form.elements.arp_probe_timeout_ms.value = config.arp_probe_timeout_ms ?? 350;
     form.elements.fast_offline_confirm.checked = config.fast_offline_confirm !== false;
     form.elements.offline_check_secs.value = config.offline_check_secs ?? 2;
     form.elements.enable_service_probe.checked = config.enable_service_probe !== false;
+    form.elements.access_window_minutes.value = config.access_window_minutes ?? 1440;
+    form.elements.lan_online_rate_min.value = Math.round((config.lan_online_rate_min ?? 0.9) * 100);
+    form.elements.short_session_secs.value = config.short_session_secs ?? 600;
+    form.elements.wifi_min_online_events.value = config.wifi_min_online_events ?? 3;
+    form.elements.wifi_min_short_sessions.value = config.wifi_min_short_sessions ?? 3;
     form.elements.trend_hours.value = config.trend_hours;
     form.elements.history_retention_days.value = config.history_retention_days;
   }
@@ -514,10 +538,16 @@
       enable_tcp: values.has('enable_tcp'),
       enable_arp: values.has('enable_arp'),
       enable_arp_probe: values.has('enable_arp_probe'),
+      arp_probe_mark_online: values.has('arp_probe_mark_online'),
       arp_probe_timeout_ms: Number(values.get('arp_probe_timeout_ms')),
       fast_offline_confirm: values.has('fast_offline_confirm'),
       offline_check_secs: Number(values.get('offline_check_secs')),
       enable_service_probe: values.has('enable_service_probe'),
+      access_window_minutes: Number(values.get('access_window_minutes')),
+      lan_online_rate_min: Number(values.get('lan_online_rate_min')) / 100,
+      short_session_secs: Number(values.get('short_session_secs')),
+      wifi_min_online_events: Number(values.get('wifi_min_online_events')),
+      wifi_min_short_sessions: Number(values.get('wifi_min_short_sessions')),
     };
     try {
       const response = await fetch('/api/config', {
@@ -531,7 +561,12 @@
       await fetchSnapshot();
       // 后端已立即触发扫描；短时间内补拉几次，确保 WebSocket 断开时 UI 也能及时刷新。
       for (const delay of [600, 1600, 3200]) {
-        setTimeout(() => { if (!authRequired) fetchSnapshot(); }, delay);
+        setTimeout(() => {
+          if (!authRequired) {
+            fetchSnapshot();
+            fetchAccess();
+          }
+        }, delay);
       }
     } catch (err) {
       $('config-msg').style.color = 'var(--red)';
@@ -669,6 +704,72 @@
     }, true);
   }
 
+  function fetchAccess() {
+    if (accessLoading) return;
+    accessLoading = true;
+    const params = new URLSearchParams({ minutes: $('access-range').value });
+    fetch(`/api/access?${params}`, { cache: 'no-store' })
+      .then((response) => {
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        return response.json();
+      })
+      .then((data) => {
+        access = data;
+        renderAccess();
+        if (snapshot) {
+          renderTable(snapshot);
+          renderGrid(snapshot);
+          if (selectedIp && !$('detail-overlay').hidden) {
+            const device = rawSnapshot?.devices.find((d) => d.ip === selectedIp);
+            if (device) renderDetail(device, snapshot.recent_events);
+          }
+        }
+      })
+      .catch((err) => console.error('获取接入分类失败:', err))
+      .finally(() => { accessLoading = false; });
+  }
+
+  function renderAccess() {
+    if (!access) return;
+    const th = access.thresholds || {};
+    const unknown = Math.max(0, (access.by_mac ? Object.keys(access.by_mac).length : 0) - access.lan_count - access.wifi_count);
+    $('access-summary').innerHTML = `
+      <div><span>统计窗口</span><b>${esc(access.window_label || '最近 24 小时')}</b></div>
+      <div><span>LAN 接入</span><b style="color:var(--green)">${access.lan_count ?? 0}</b></div>
+      <div><span>疑似 WiFi 接入</span><b style="color:var(--amber)">${access.wifi_count ?? 0}</b></div>
+      <div><span>样本不足</span><b>${unknown}</b></div>`;
+    const items = Object.values(access.by_mac || {}).sort((a, b) => {
+      const order = { wifi: 0, lan: 1, unknown: 2 };
+      return (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || b.online_events - a.online_events || a.mac.localeCompare(b.mac);
+    });
+    const box = $('access-list');
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">所选窗口内暂无带 MAC 的使用区间记录</div>';
+    } else {
+      box.innerHTML = items.map((info) => `
+        <div class="access-item" data-mac="${esc(info.mac)}" data-ip="${esc((info.ips || [])[0] || '')}">
+          <div class="access-item-top">
+            <span class="mono">${esc(info.mac)}</span>
+            <span class="access-badge ${esc(info.kind)}">${esc(ACCESS_LABELS[info.kind] || info.kind)}</span>
+          </div>
+          <div class="access-item-meta">
+            <span>IP <b>${esc((info.ips || []).join(', ') || '--')}</b></span>
+            <span>在线率 <b>${(info.online_rate * 100).toFixed(1)}%</b></span>
+            <span>上线 <b>${info.online_events}</b> 次</span>
+            <span>短会话 <b>${info.short_sessions}</b> 次</span>
+          </div>
+          <div class="access-item-reason">${esc(info.reason)}</div>
+        </div>`).join('');
+    }
+    const shortMin = Math.round((th.short_session_secs || 600) / 60);
+    $('access-foot').innerHTML =
+      `<b>判定口径（${esc(access.window_label || '最近 24 小时')}滚动窗口，按同一 MAC 合并在线区间）：</b>` +
+      `LAN = 在线率 ≥ <code>${Math.round((th.lan_online_rate_min ?? 0.9) * 100)}%</code>；` +
+      `疑似 WiFi = 未达 LAN 阈值且上线 ≥ <code>${th.wifi_min_online_events ?? 3}</code> 次` +
+      ` 或单次短于 <code>${shortMin}</code> 分钟的会话 ≥ <code>${th.wifi_min_short_sessions ?? 3}</code> 次；` +
+      `其余为样本不足。可在「参数设置」调整窗口（30 分钟 / 1 小时 / 24 小时 / 7 天）与阈值。`;
+  }
+
   function segmentsFor(device, events, now) {
     const sorted = events
       .filter((event) => event.ip === device.ip)
@@ -701,8 +802,10 @@
       <div><span>累计在线</span><b>${esc(fmtDuration(device.total_online_ms))}</b></div>
       <div><span>可用率</span><b>${(device.availability * 100).toFixed(1)}%</b></div>
       <div><span>上线次数 / 平均延迟</span><b>${device.sessions} / ${esc(fmtLatency(device.latency_ms))}</b></div>`;
+    const accessInfo = accessInfoForMac(device.mac);
     const extra = [
       device.method ? `探测方式：<b>${esc(({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[device.method] || device.method)}</b>` : null,
+      accessInfo ? `接入类型：<b>${esc(ACCESS_LABELS[accessInfo.kind] || accessInfo.kind)}</b>（${esc(accessInfo.reason)}）` : null,
       device.open_ports?.length ? `开放端口：<b>${esc(device.open_ports.join(', '))}</b>` : null,
       device.service_info ? `服务探查：<b>${esc(device.service_info)}</b>` : null,
     ].filter(Boolean).join('　');
@@ -837,6 +940,15 @@
     $('occ-bucket').addEventListener('change', fetchOccupancy);
     $('occ-range').addEventListener('change', fetchOccupancy);
     $('occ-refresh').addEventListener('click', fetchOccupancy);
+    $('access-range').addEventListener('change', fetchAccess);
+    $('access-refresh').addEventListener('click', fetchAccess);
+    $('access-list').addEventListener('click', (event) => {
+      const item = event.target.closest('.access-item');
+      if (!item?.dataset.ip) return;
+      const device = snapshot?.devices.find((d) => d.ip === item.dataset.ip)
+        || rawSnapshot?.devices.find((d) => d.ip === item.dataset.ip);
+      if (device) openDetail(device);
+    });
     $('device-tbody').addEventListener('click', (event) => {
       const row = event.target.closest('tr[data-ip]');
       if (!row) return;
@@ -899,14 +1011,14 @@
       initCharts();
       bindEvents();
     }
-    fetchSnapshot().then(fetchOccupancy);
+    fetchSnapshot().then(() => { fetchOccupancy(); fetchAccess(); });
     connectWebSocket();
     clearInterval(pollTimer);
     clearInterval(occTimer);
     pollTimer = setInterval(() => {
       if (!socket || socket.readyState !== WebSocket.OPEN) fetchSnapshot();
     }, 5000);
-    occTimer = setInterval(fetchOccupancy, 60_000);
+    occTimer = setInterval(() => { fetchOccupancy(); fetchAccess(); }, 60_000);
   }
 
   async function postAuth(path, body) {

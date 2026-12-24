@@ -5,15 +5,16 @@
 ## 功能
 
 - **手动配置扫描网段**：首次使用需自行在 `config.toml` 或 Web「参数设置」填写 CIDR；`subnets` 为空时不自动扫描或铺开本机网卡的所有 IP，参数抽屉会列出本机网卡网段仅作填写参考。
-- **多通道并发探测**：ICMP Echo（非特权 socket）+ TCP 端口连接探测并行执行；Linux 同网段额外主动 ARP 探测（可发现禁用 ICMP/TCP 的设备并取真实 MAC）；被动读取 `arp -a` / `/proc/net/arp` 补全 MAC。TCP 命中端口明细、HTTP/HTTPS 服务指纹（状态/Server/标题）、mDNS / NetBIOS 主机名在上线时异步补充采集，不阻塞扫描周期。
+- **多通道并发探测**：ICMP Echo（非特权 socket）+ TCP 端口连接探测并行执行；Linux 同网段额外主动 ARP 探测用于补齐真实 MAC，默认**不**凭 ARP 回复单独判在线（过滤默认网关/虚拟交换机 MAC，避免代理 ARP 造成「设备没开却出现 0~3 分钟使用区间」的假在线）；被动读取 `arp -a` / `/proc/net/arp` 补全 MAC，且每轮整体重置不跨轮残留。TCP 命中端口明细、HTTP/HTTPS 服务指纹（状态/Server/标题）、mDNS / NetBIOS 主机名在上线时异步补充采集，不阻塞扫描周期。
 - **抗抖动 + 快速离线判定**：在线设备单次失联会立即短超时复核两次，真实关机在当轮即判离线（约 1~2 秒）；复核仍失败才累计失败轮数，避免偶发丢包误报。大网段边扫边分批写库推快照，不等整轮扫完。进程正常退出与重启时都会结算遗留在线会话，停机时间不计入在线时长；网段变更或排除 IP 后脱离扫描范围的设备也会即时结算，不会永久停留在关机前的动态。
 - **配置保存即时生效**：Web「参数设置」保存后立即触发一轮扫描并推送新快照，无需等当前扫描间隔结束。
 - **累计在线时长与可用率**：按会话累加，记录上线次数、平均延迟、探测次数。
 - **按域分组**：`subnets` 中每个 CIDR 视为一个域，看板顶部可切换「全部域 / 某个网段」，切换后 KPI、三张图、事件流和设备清单都只显示该域，不与其他网段混在一起。
 - **可视化**：在线/离线环形图、累计在线时长 TOP10 柱状图、在线数趋势折线图、实时状态变更流、设备清单与单 IP 在线时间线。全部图表由内嵌 ECharts 渲染，无需外网。
-- **IP 网格总览**：参考 Advanced IP Scanner / Angry IP Scanner / NetTools Pro 的网格视图，网段内每个 IP 一个小格子全部铺开。每格由三条独立竖条组成，互不覆盖：① 状态（绿=在线、红=离线、灰=未发现），② 探测方式（青绿=ICMP、蓝=TCP、暗=非在线），③ 近期标记（橙=刚离线 30 分钟内按离线判定起算、白=48 小时内 MAC/设备变化、暗=无）。双通道同时成功时固定优先 ICMP，避免绿/蓝每轮反转。支持 16/24/32 列或自适应、显示 IP 末位、高亮在线/离线/已发现；悬浮显示主机名、MAC、延迟、累计在线、可用率、上线次数与近期标记，点击打开历史时间线。
+- **IP 网格总览**：参考 Advanced IP Scanner / Angry IP Scanner / NetTools Pro 的网格视图，网段内每个 IP 一个小格子全部铺开。每格由三条独立竖条组成，互不覆盖：① 状态（绿=在线、红=离线、灰=未发现），② 探测方式（青绿=ICMP、蓝=TCP、紫=主动 ARP、暗=非在线），③ 近期标记（橙=刚离线 30 分钟内按离线判定起算、白=48 小时内 MAC/设备变化、暗=无）。双通道同时成功时固定优先 ICMP，避免绿/蓝每轮反转。支持 16/24/32 列或自适应、显示 IP 末位、高亮在线/离线/已发现；悬浮显示主机名、MAC、延迟、累计在线、可用率、上线次数与近期标记，点击打开历史时间线。
 - **坐席占用图 · IP 点阵四象图**：每个 IP 一个点，横轴为所选时段在线率（已知时间桶中在线的比例），上排为当前在线、下排为当前离线，以 80% 为界分成四象：右上长期在线、左上偶发在线、右下异常掉线、左下长期离线。支持近 30 分钟 / 1 小时 / 6 小时 / 24 小时 / 7 天范围与 5 分钟 ~ 1 小时粒度；一键快捷筛选全部 / 当前在线 / 当前离线 / 长期在线 / 异常掉线 / 偶发在线 / 长期离线；汇总在线/离线数量、完全在线与长期在线 IP、上下线变化、末桶状态。悬浮查看在线率、MAC/主机名、累计在线与最近状态，点击圆点打开该 IP 历史时间线。
 - **IP 使用区间 / MAC 历史**：每个 IP 的一段连续在线记为一条使用区间，记录 MAC、开始/结束时间与最近探测时间。长期在线只更新 `last_seen` 不重复写行，离线或 MAC 变化时闭合旧段并开新段；详情弹窗可查看该 IP 的全部使用区间。
+- **接入类型标注（LAN / 疑似 WiFi）**：按同一 MAC 合并重叠在线区间后，在所选滚动窗口（默认最近 24 小时，可切换 30 分钟 / 1 小时 / 24 小时 / 7 天）内统计在线率、上线次数与短会话次数。在线率 ≥90% 标注「LAN 接入」；未达 LAN 阈值且上线 ≥3 次或短会话（单次 <10 分钟）≥3 次标注「疑似 WiFi 接入」；其余标注「样本不足」。看板独立卡片、网格悬浮、设备清单与详情弹窗都会显示标注及判定依据（含窗口口径）。
 - **运行时调参**：Web 界面「参数设置」直接修改网段、排除 IP、超时、扫描间隔、并发、端口、离线阈值、历史保留天数等，即时生效并原地写回 `config.toml`（保留原有注释和示例）。修改「历史保留天数」会**立即触发一次清理**，无需等下一轮。
 - **长稳运行与自维护**：默认只保留最近 90 天数据；启动即清理一次，之后按时间最多每 10 分钟清理过期事件、过期使用区间和长期失联设备，并截断 WAL 回收空间。页脚实时显示事件数、使用段数、库大小、保留天数与上次清理结果。WebSocket 断线自动重连 + 轮询兜底。
 - **首次安装登录引导**：首次打开 Web 创建管理员账号与密码（Argon2id 哈希），之后每次新登录都需要账号密码；同一浏览器会话有效期内不再重复验证，退出登录或会话过期后需重新登录。定期清理过期会话，但**不清除任何监控记录、设备信息或配置**。
@@ -109,19 +110,40 @@ python .\01-fnos-packaging\build_fpk.py
 | `offline_threshold` | `2` | 连续失败多少轮判定离线 |
 | `enable_icmp` / `enable_tcp` / `enable_arp` | `true` | 探测方式开关 |
 | `enable_arp_probe` / `arp_probe_timeout_ms` | `true` / `350` | Linux 同网段主动 ARP 探测及等待回复超时（需 root raw socket，无权限自动降级） |
+| `arp_probe_mark_online` | `false` | 是否允许「仅 ARP 有回复」单独判在线；默认关闭，避免代理 ARP / 虚拟交换机代答造成假在线 |
 | `fast_offline_confirm` / `offline_check_secs` | `true` / `2` | 在线设备失联立即短超时复核，并按秒级看门狗巡检在线 IP，与完整扫描间隔解耦 |
 | `enable_service_probe` | `true` | 上线后异步补充 HTTP 指纹、mDNS / NetBIOS 主机名与开放端口明细 |
+| `access_window_minutes` | `1440` | 接入类型判定滚动窗口（分钟）：30 / 60 / 1440=最近 24 小时 / 10080=最近 7 天 |
+| `lan_online_rate_min` | `0.90` | LAN 接入：所选窗口内在线率下限 |
+| `wifi_min_online_events` | `3` | 疑似 WiFi：所选窗口内上线次数下限 |
+| `short_session_secs` | `600` | 短会话阈值（秒）：单次在线短于该值 |
+| `wifi_min_short_sessions` | `3` | 疑似 WiFi：所选窗口内短会话次数下限 |
 | `history_retention_days` | `90` | 历史保留天数；Web 修改后立即清理 |
 | `trend_hours` | `24` | 趋势图展示时长 |
 | `arp_refresh_every` | `3` | ARP 刷新周期（轮） |
 
 扫描目标上限为 65,536 个 IP，避免误配 `/8` 之类超大网段拖垮进程。各参数在启动时还会做范围钳制。`config.toml` 本身带有逐项注释和多网段、排除 IP、端口列表示例，Web 端保存配置只替换对应行，不会抹掉注释。
 
+### 阈值时间基准一览
+
+所有带阈值的判定均明确计算尺度，不存在模糊的「默认按天/按小时」：
+
+| 时间基准 | 涉及阈值 / 判定 |
+| --- | --- |
+| 毫秒 / 秒（实时单次） | `tcp_timeout_ms`、`icmp_timeout_ms`、`arp_probe_timeout_ms`、`offline_check_secs`（看门狗巡检间隔）、失联即时复核超时、`short_session_secs`（单次在线会话长度） |
+| 按扫描轮次（每轮 = `scan_interval_secs` 秒） | `offline_threshold`（连续失败 N 轮判离线）、`arp_refresh_every`（每 N 轮刷新被动 ARP 缓存） |
+| 30 分钟滚动窗口 | IP 网格近期条「刚离线 30 分钟内」（自判定离线时刻起算） |
+| 48 小时滚动窗口 | IP 网格近期条「MAC / 设备变化」 |
+| 坐席占用图所选时段（30 分钟 ~ 7 天，桶粒度 5 / 15 / 30 / 60 分钟） | 四象 80% 在线率分界、长期在线 / 完全在线 / 异常掉线筛选与汇总 |
+| `trend_hours` 所选小时数 | 在线数量趋势折线图 |
+| `access_window_minutes` 所选滚动窗口（默认最近 24 小时） | `lan_online_rate_min`、`wifi_min_online_events`、`wifi_min_short_sessions`、上线次数与短会话次数 |
+| 天（默认 90 天） | `history_retention_days` 数据自清理（启动即清理，之后按时间最多每 10 分钟一次） |
+
 ## 探测原理与适用边界
 
 - ICMP 使用 `surge-ping` 的非特权 datagram socket，通常无需管理员权限；若系统禁止创建该 socket，会自动降级为 TCP + ARP，日志中会有提示。
 - TCP 探测能发现开放了常见端口的设备；部分设备只响应 ICMP 但无开放端口，此时依赖 ICMP 通道。
-- 被动 ARP 缓存（`arp -a` / `/proc/net/arp`）只反映近期通信过的设备，作为 MAC 补全手段，不作为在线判据；Linux 主动 ARP 则直接向同二层网段发 ARP Request，可在 ICMP/TCP 均被拦截时判活并获取 MAC，但要求能创建 AF_PACKET raw socket（飞牛 FPK 以 root 运行满足），无权限时自动降级为 ICMP/TCP。
+- 被动 ARP 缓存（`arp -a` / `/proc/net/arp`）只反映近期通信过的设备，作为 MAC 补全手段，不作为在线判据，且每轮整体替换避免跨轮残留旧 MAC；Linux 主动 ARP 向同二层网段发 ARP Request 获取真实 MAC 并过滤默认网关/虚拟交换机地址，默认也不单独判在线（若确无代理 ARP 可开启 `arp_probe_mark_online = true`）。主动 ARP 需要 AF_PACKET raw socket（飞牛 FPK 以 root 运行满足），无权限时自动降级为 ICMP/TCP。
 - HTTP 指纹与 mDNS / NetBIOS 主机名属于辅助探查，失败不影响在线状态判定；结果可在网格悬浮与 IP 详情中查看。
 - 防火墙可能过滤 ICMP 或部分端口；若某些设备长期显示离线但确实在线，可在「参数设置」里调整端口列表或增大超时。
 
@@ -143,7 +165,10 @@ python .\01-fnos-packaging\build_fpk.py
 | PUT | `/api/config` | 运行时修改阈值 |
 | GET | `/api/scan` | 立即触发一轮扫描 |
 | GET | `/api/occupancy?subnet=192.168.1.0/24&minutes=1440&bucket=1800` | 坐席占用点阵四象图数据与汇总（`minutes` 优先，兼容旧 `hours`，范围 5 分钟 ~ 7 天） |
+| GET | `/api/access?minutes=1440` | 接入类型分类（30 分钟 ~ 7 天，默认按 `access_window_minutes`，返回窗口、阈值、按 MAC 的在线率/上线次数/短会话与判定依据） |
 | WS | `/ws` | 实时快照与事件推送 |
+
+`snapshot.access` 与 `/api/access` 返回 `window_label`、`thresholds`、`by_mac`、`lan_count`、`wifi_count`，每条 `by_mac` 含 `kind`（`lan` / `wifi` / `unknown`）、合并后的 `online_ms`、`online_rate`、`online_events`、`short_sessions` 与带窗口口径的 `reason`。分类先判 LAN（在线率 ≥90%），再判疑似 WiFi（多次上线或多次短会话），避免频繁重启的有线设备被误标为 WiFi。
 
 `snapshot.domains` 返回每个域的独立统计、趋势与设备清单；`occupancy` 中 `cells` 的值为 `0=未采集 / 1=在线 / 2=离线`，`full_online` 表示所选时段每个时间桶都在线，`long_online` 表示在线桶占全部时间桶的比例 ≥ 80%。`rows` 每项还返回 `online_buckets` / `known_buckets` / `current_online` / `total_online_ms`，供前端计算在线率并划入四象（在线率 = `online_buckets / known_buckets`，80% 为长期/偶发分界，上排当前在线、下排当前离线）。占用数据由状态变更事件还原，因此时间精度受 `offline_threshold` 与历史保留天数影响。
 

@@ -48,6 +48,12 @@ pub struct OccupancyQuery {
     pub bucket: Option<u32>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AccessQuery {
+    /// 接入类型判定窗口（分钟），支持 30 / 60 / 1440 / 10080，省略时用配置窗口。
+    pub minutes: Option<u32>,
+}
+
 type ApiResult<T> = Result<T, ApiError>;
 
 struct ApiError {
@@ -94,7 +100,8 @@ pub fn router(state: AppState) -> Router {
         .route("/devices/{ip}/usage", get(device_usage))
         .route("/config", put(update_config))
         .route("/scan", get(trigger_scan))
-        .route("/occupancy", get(occupancy));
+        .route("/occupancy", get(occupancy))
+        .route("/access", get(access_classification));
 
     let guarded = Router::new()
         .nest("/api", public_api.merge(api))
@@ -411,6 +418,22 @@ async fn occupancy(
         .monitor
         .store
         .occupancy(subnet, span_secs, query.bucket.unwrap_or(1800))?;
+    Ok(Json(data))
+}
+
+async fn access_classification(
+    State(state): State<AppState>,
+    Query(query): Query<AccessQuery>,
+) -> ApiResult<Json<crate::store::AccessDto>> {
+    let cfg = state.monitor.config.read().await.clone();
+    let mut thresholds = crate::store::AccessThresholds::from_config(&cfg);
+    if let Some(minutes) = query.minutes {
+        thresholds.window_minutes = minutes.clamp(30, 10_080);
+    }
+    let data = state
+        .monitor
+        .store
+        .access_classification(crate::store::now_ms(), &thresholds)?;
     Ok(Json(data))
 }
 

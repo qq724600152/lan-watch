@@ -165,6 +165,69 @@ pub struct RecentActivity {
     pub mac_changed: bool,
 }
 
+/// 接入类型判定阈值；所有阈值统一以 `window_minutes` 为计算窗口。
+#[derive(Debug, Clone, Serialize)]
+pub struct AccessThresholds {
+    /// 判定窗口（分钟）：30 / 60 / 1440 / 10080，默认 1440 = 最近 24 小时
+    pub window_minutes: u32,
+    /// LAN 接入：窗口内在线时长占比 ≥ 该值
+    pub lan_online_rate_min: f64,
+    /// 疑似 WiFi 接入：窗口内上线次数 ≥ 该值
+    pub wifi_min_online_events: u32,
+    /// 短会话阈值（秒）
+    pub short_session_secs: u64,
+    /// 疑似 WiFi 接入：窗口内短会话数 ≥ 该值
+    pub wifi_min_short_sessions: u32,
+}
+
+impl AccessThresholds {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        Self {
+            window_minutes: cfg.access_window_minutes,
+            lan_online_rate_min: cfg.lan_online_rate_min,
+            wifi_min_online_events: cfg.wifi_min_online_events,
+            short_session_secs: cfg.short_session_secs,
+            wifi_min_short_sessions: cfg.wifi_min_short_sessions,
+        }
+    }
+
+    pub fn window_label(&self) -> String {
+        match self.window_minutes {
+            m if m < 60 => format!("最近 {} 分钟", m),
+            m if m < 1440 => format!("最近 {} 小时", m / 60),
+            1440 => "最近 24 小时".into(),
+            m => format!("最近 {} 天", m / 1440),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccessInfo {
+    pub mac: String,
+    pub ips: Vec<String>,
+    pub online_ms: i64,
+    pub window_ms: i64,
+    pub online_rate: f64,
+    pub online_events: u32,
+    pub short_sessions: u32,
+    /// "lan" = LAN 接入；"wifi" = 疑似 WiFi 接入；"unknown" = 样本不足
+    pub kind: &'static str,
+    /// 判定依据（含时间窗口与阈值）
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccessDto {
+    pub from: i64,
+    pub to: i64,
+    pub window_minutes: u32,
+    pub window_label: String,
+    pub thresholds: AccessThresholds,
+    pub by_mac: HashMap<String, AccessInfo>,
+    pub lan_count: usize,
+    pub wifi_count: usize,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -1076,6 +1139,127 @@ impl Store {
         Ok(result)
     }
 
+    /// 按 MAC 汇总指定窗口内的在线率与上下线次数，标注 LAN 接入 / 疑似 WiFi 接入。
+    /// 所有阈值统一基于 `thresholds.window_minutes` 的滚动窗口（默认最近 24 小时）。
+    pub fn access_classification(
+        &self,
+        now: i64,
+        thresholds: &AccessThresholds,
+    ) -> anyhow::Result<AccessDto> {
+        let window_ms = thresholds.window_minutes as i64 * 60_000;
+        let from = now - window_ms;
+        let short_ms = thresholds.short_session_secs as i64 * 1000;
+        let label = thresholds.window_label();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT ip, mac, start_ts, end_ts FROM ip_usage \
+             WHERE start_ts <= ?2 AND (end_ts IS NULL OR end_ts >= ?1)",
+        )?;
+        let rows = stmt.query_map(params![from, now], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        #[derive(Default)]
+        struct Agg {
+            ips: HashSet<String>,
+            intervals: Vec<(i64, i64)>,
+        }
+        let mut grouped: HashMap<String, Agg> = HashMap::new();
+        for row in rows {
+            let (ip, mac, start_ts, end_ts) = row?;
+            let Some(mac) = mac.filter(|m| !m.trim().is_empty()) else {
+                continue;
+            };
+            let mac = mac.to_uppercase();
+            let start = start_ts.max(from);
+            let end = end_ts.unwrap_or(now).min(now);
+            if end < start {
+                continue;
+            }
+            let entry = grouped.entry(mac).or_default();
+            entry.ips.insert(ip);
+            entry.intervals.push((start, end));
+        }
+
+        let mut by_mac = HashMap::new();
+        for (mac, agg) in grouped {
+            // 合并同 MAC 的重叠区间（同一设备多 IP / MAC 变更分段），避免在线时长与上线次数重复计数。
+            let mut intervals = agg.intervals;
+            intervals.sort_by_key(|(start, _)| *start);
+            let mut merged: Vec<(i64, i64)> = Vec::new();
+            for (start, end) in intervals {
+                match merged.last_mut() {
+                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    _ => merged.push((start, end)),
+                }
+            }
+            let online_ms: i64 = merged.iter().map(|(s, e)| e - s).sum();
+            let online_events = merged.len() as u32;
+            let short_sessions = merged.iter().filter(|(s, e)| e - s < short_ms).count() as u32;
+            let online_rate = (online_ms as f64 / window_ms as f64).clamp(0.0, 1.0);
+            // 优先判定长期在线（LAN），再判定多次上下线/短会话（疑似 WiFi）。
+            let (kind, reason) = if online_rate >= thresholds.lan_online_rate_min {
+                (
+                    "lan",
+                    format!(
+                        "{label}在线率 {:.1}%（≥{:.0}%，按 LAN 接入）",
+                        online_rate * 100.0,
+                        thresholds.lan_online_rate_min * 100.0
+                    ),
+                )
+            } else if online_events >= thresholds.wifi_min_online_events
+                || short_sessions >= thresholds.wifi_min_short_sessions
+            {
+                (
+                    "wifi",
+                    format!(
+                        "{label}上线 {} 次（≥{} 次）/ 短会话 {} 次（≥{} 次，短于 {} 分钟），疑似 WiFi 接入",
+                        online_events,
+                        thresholds.wifi_min_online_events,
+                        short_sessions,
+                        thresholds.wifi_min_short_sessions,
+                        thresholds.short_session_secs / 60
+                    ),
+                )
+            } else {
+                ("unknown", format!("{label}样本不足或在线率未达 LAN 阈值"))
+            };
+            by_mac.insert(
+                mac.clone(),
+                AccessInfo {
+                    mac,
+                    ips: agg.ips.into_iter().collect(),
+                    online_ms,
+                    window_ms,
+                    online_rate,
+                    online_events,
+                    short_sessions,
+                    kind,
+                    reason,
+                },
+            );
+        }
+        let lan_count = by_mac.values().filter(|v| v.kind == "lan").count();
+        let wifi_count = by_mac.values().filter(|v| v.kind == "wifi").count();
+        Ok(AccessDto {
+            from,
+            to: now,
+            window_minutes: thresholds.window_minutes,
+            window_label: label.clone(),
+            thresholds: thresholds.clone(),
+            by_mac,
+            lan_count,
+            wifi_count,
+        })
+    }
+
     /// 供快照展示的数据量统计。
     pub fn counts(&self) -> anyhow::Result<StoreCounts> {
         let conn = self
@@ -1209,6 +1393,71 @@ mod tests {
         assert!(!device.online);
         assert_eq!(device.total_online_ms, 3_000);
         assert_eq!(store.device_events("127.0.0.9", 10).unwrap().len(), 2);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn access_classification_distinguishes_lan_and_wifi_by_window() {
+        let (store, path) = temp_store("access");
+        let now = 2_000_000_i64;
+        let th24 = AccessThresholds {
+            window_minutes: 1440,
+            lan_online_rate_min: 0.90,
+            wifi_min_online_events: 3,
+            short_session_secs: 600,
+            wifi_min_short_sessions: 3,
+        };
+        let mut th30 = th24.clone();
+        th30.window_minutes = 30;
+        {
+            let conn = store.conn.lock().unwrap();
+            // LAN 设备：同一 MAC 连续在线 23 小时
+            conn.execute(
+                "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) VALUES (?1, ?2, ?3, ?4, ?4)",
+                params!["10.0.0.1", "AA:AA:AA:AA:AA:01", now - 23 * 3_600_000, now],
+            )
+            .unwrap();
+            // WiFi 设备：同一 MAC 多次短时上下线（间隔数小时，分布在 24h 内；最近 10 分钟还有 1 次）
+            for minutes in [20 * 60, 15 * 60, 10 * 60, 4 * 60, 10] {
+                let start = now - minutes * 60_000;
+                conn.execute(
+                    "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params!["10.0.0.2", "BB:BB:BB:BB:BB:02", start, start + 120_000],
+                )
+                .unwrap();
+            }
+            // 同一 MAC 两个 IP 的重叠区间：合并后不应重复计入在线时长
+            conn.execute(
+                "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) VALUES (?1, ?2, ?3, ?4, ?4)",
+                params!["10.0.0.3", "AA:AA:AA:AA:AA:01", now - 23 * 3_600_000, now],
+            )
+            .unwrap();
+        }
+        let d = store.access_classification(now, &th24).unwrap();
+        assert_eq!(d.by_mac["AA:AA:AA:AA:AA:01"].kind, "lan");
+        assert_eq!(d.by_mac["AA:AA:AA:AA:AA:01"].online_events, 1);
+        assert_eq!(d.by_mac["AA:AA:AA:AA:AA:01"].online_ms, 23 * 3_600_000);
+        assert_eq!(d.by_mac["BB:BB:BB:BB:BB:02"].kind, "wifi");
+        assert_eq!(d.by_mac["BB:BB:BB:BB:BB:02"].online_events, 5);
+        assert_eq!(d.by_mac["BB:BB:BB:BB:BB:02"].short_sessions, 5);
+        assert!(
+            d.by_mac["BB:BB:BB:BB:BB:02"]
+                .reason
+                .contains("最近 24 小时")
+        );
+        assert_eq!(d.lan_count, 1);
+        assert_eq!(d.wifi_count, 1);
+
+        let d30 = store.access_classification(now, &th30).unwrap();
+        assert_eq!(d30.window_label, "最近 30 分钟");
+        assert!(
+            d30.by_mac["AA:AA:AA:AA:AA:01"]
+                .reason
+                .contains("最近 30 分钟")
+        );
+        // 30 分钟窗口只有 1 次上线，不足以判定 WiFi，说明阈值严格随窗口变化
+        assert_eq!(d30.by_mac["BB:BB:BB:BB:BB:02"].kind, "unknown");
+        assert_eq!(d30.by_mac["BB:BB:BB:BB:BB:02"].online_events, 1);
         cleanup(&path);
     }
 

@@ -1,25 +1,27 @@
 //! Linux 同网段主动 ARP 探测（AF_PACKET raw socket）。
 //!
 //! 与被动读取 `arp -a` / `/proc/net/arp` 不同，主动 ARP 会即时向目标发出 ARP Request：
-//! - 即使目标禁用了 ICMP 且没有开放 TCP 端口，也能凭 ARP Reply 判活并拿到真实 MAC；
-//! - 目标真正断电/关机后不会有 ARP Reply，不会像被动缓存那样残留陈旧 MAC；
-//! - 仅对与本机同二层网段的 IP 发起，避免路由器代答造成跨网段误判。
+//! - 即使目标禁用了 ICMP 且没有开放 TCP 端口，也能凭 ARP Reply 获取同网段 MAC；
+//! - 默认只用于 MAC 补全，不单独判在线（路由器/虚拟交换机的代理 ARP 可能用关机设备 IP 代答）；
+//! - 仅对与本机同二层网段的 IP 发起，并过滤默认网关 MAC。
 //!   需要 raw socket 权限（飞牛 FPK 以 root 运行）；权限不足时静默返回空结果并降级为 ICMP/TCP。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 #[cfg(target_os = "linux")]
 use if_addrs::{IfAddr, get_if_addrs};
-#[cfg(target_os = "linux")]
-use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::net::Ipv4Addr;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-pub async fn active_arp_probe(targets: &[IpAddr], timeout_ms: u64) -> HashMap<IpAddr, String> {
+pub async fn active_arp_probe(
+    targets: &[IpAddr],
+    timeout_ms: u64,
+    ignore_macs: HashSet<String>,
+) -> HashMap<IpAddr, String> {
     let targets: Vec<Ipv4Addr> = targets
         .iter()
         .filter_map(|ip| match ip {
@@ -30,14 +32,45 @@ pub async fn active_arp_probe(targets: &[IpAddr], timeout_ms: u64) -> HashMap<Ip
     if targets.is_empty() || timeout_ms == 0 {
         return HashMap::new();
     }
-    tokio::task::spawn_blocking(move || linux_probe(&targets, timeout_ms))
+    tokio::task::spawn_blocking(move || linux_probe(&targets, timeout_ms, &ignore_macs))
         .await
         .unwrap_or_default()
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn active_arp_probe(_targets: &[IpAddr], _timeout_ms: u64) -> HashMap<IpAddr, String> {
+pub async fn active_arp_probe(
+    _targets: &[IpAddr],
+    _timeout_ms: u64,
+    _ignore_macs: HashSet<String>,
+) -> HashMap<IpAddr, String> {
     HashMap::new()
+}
+
+/// 取默认网关 MAC，用于过滤网关/虚拟交换机代答的代理 ARP。
+#[cfg(target_os = "linux")]
+pub fn gateway_mac(passive: &HashMap<IpAddr, String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/net/route") {
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 3 || cols[1] != "00000000" {
+                continue;
+            }
+            if let Ok(gw) = u32::from_str_radix(cols[2], 16) {
+                let ip = IpAddr::V4(Ipv4Addr::from(gw.to_le_bytes()));
+                if let Some(mac) = passive.get(&ip) {
+                    out.insert(mac.clone());
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn gateway_mac(_passive: &HashMap<IpAddr, String>) -> HashSet<String> {
+    HashSet::new()
 }
 
 #[cfg(target_os = "linux")]
@@ -136,7 +169,11 @@ fn build_arp_request(src_mac: &[u8; 6], src_ip: Ipv4Addr, target_ip: Ipv4Addr) -
 }
 
 #[cfg(target_os = "linux")]
-fn linux_probe(targets: &[Ipv4Addr], timeout_ms: u64) -> HashMap<IpAddr, String> {
+fn linux_probe(
+    targets: &[Ipv4Addr],
+    timeout_ms: u64,
+    ignore_macs: &HashSet<String>,
+) -> HashMap<IpAddr, String> {
     const ETH_P_ARP: u16 = 0x0806;
     let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, htons(ETH_P_ARP) as i32) };
     if fd < 0 {
@@ -241,6 +278,9 @@ fn linux_probe(targets: &[Ipv4Addr], timeout_ms: u64) -> HashMap<IpAddr, String>
             .map(|b| format!("{b:02X}"))
             .collect::<Vec<_>>()
             .join(":");
+        if ignore_macs.contains(&mac) {
+            continue; // 网关/虚拟交换机代理 ARP，非目标设备真实回复
+        }
         found.entry(IpAddr::V4(sender_ip)).or_insert(mac);
     }
     unsafe { libc::close(fd) };

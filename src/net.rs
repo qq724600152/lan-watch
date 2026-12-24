@@ -32,6 +32,7 @@ pub struct ProbeSettings {
     pub enable_tcp: bool,
     /// Linux 同网段主动 ARP 探测（可发现禁用 ICMP/TCP 的设备并补全 MAC）。
     pub enable_arp_probe: bool,
+    pub arp_probe_mark_online: bool,
     pub arp_probe_timeout_ms: u64,
 }
 
@@ -45,6 +46,7 @@ impl ProbeSettings {
             enable_icmp: cfg.enable_icmp,
             enable_tcp: cfg.enable_tcp,
             enable_arp_probe: cfg.enable_arp_probe,
+            arp_probe_mark_online: cfg.arp_probe_mark_online,
             arp_probe_timeout_ms: cfg.arp_probe_timeout_ms,
         }
     }

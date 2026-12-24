@@ -7,8 +7,8 @@ use crate::net::{
     read_arp_cache, reverse_hostname,
 };
 use crate::store::{
-    EventDto, PruneStats, RECENT_OFFLINE_MS, StatsDto, Store, StoreCounts, TrendDto, now_ms,
-    stats_from_devices,
+    AccessDto, AccessThresholds, EventDto, PruneStats, RECENT_OFFLINE_MS, StatsDto, Store,
+    StoreCounts, TrendDto, now_ms, stats_from_devices,
 };
 use futures::StreamExt;
 use serde::Serialize;
@@ -82,6 +82,7 @@ pub struct Snapshot {
     pub recent_events: Vec<EventDto>,
     pub scan: ScanInfo,
     pub domains: Vec<DomainDto>,
+    pub access: AccessDto,
     pub maintenance: MaintenanceDto,
 }
 
@@ -243,7 +244,8 @@ impl Monitor {
                     HashMap::new()
                 };
                 let active = if do_active_arp {
-                    arp::active_arp_probe(&targets, arp_timeout).await
+                    let ignore = arp::gateway_mac(&passive);
+                    arp::active_arp_probe(&targets, arp_timeout, ignore).await
                 } else {
                     HashMap::new()
                 };
@@ -264,12 +266,16 @@ impl Monitor {
                 }
             };
             let (passive_arp, active_arp) = arp_result;
-            if !passive_arp.is_empty() {
+            if do_passive_arp {
+                // 每轮以当前系统 ARP 缓存为准整体替换，避免关机设备的旧 MAC 跨轮残留。
                 arp = passive_arp;
                 arp_counter = 0;
                 tracing::debug!("ARP 缓存刷新，识别 {} 个 MAC 地址", arp.len());
+            } else {
+                arp.clear();
             }
             arp_counter += 1;
+            // 主动 ARP 的 MAC 仅在本轮生效（arp 每轮已重置），不跨轮累积。
             for (ip, mac) in &active_arp {
                 arp.insert(*ip, mac.clone());
             }
@@ -331,18 +337,24 @@ impl Monitor {
                 continue;
             }
 
-            // 主动 ARP 判活的设备即使 ICMP/TCP 全被拦截也视为在线。
-            let arp_only: Vec<ProbeResult> = active_arp
-                .keys()
-                .filter(|ip| !online_seen.contains(ip))
-                .map(|ip| ProbeResult {
-                    ip: *ip,
-                    online: true,
-                    latency_ms: 0.0,
-                    method: "arp",
-                    open_ports: Vec::new(),
-                })
-                .collect();
+            // 主动 ARP 仅补 MAC，默认不单独判在线：路由器/虚拟交换机的代理 ARP
+            // 可能用关机设备的 IP 回复，若直接判活会与看门狗的 ICMP/TCP 判定反复震荡，
+            // 产生「设备没开却出现 0~3 分钟使用区间」的假在线。仅在明确无代理 ARP 时开启。
+            let arp_only: Vec<ProbeResult> = if settings.arp_probe_mark_online {
+                active_arp
+                    .keys()
+                    .filter(|ip| !online_seen.contains(ip))
+                    .map(|ip| ProbeResult {
+                        ip: *ip,
+                        online: true,
+                        latency_ms: 0.0,
+                        method: "arp",
+                        open_ports: Vec::new(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             if !arp_only.is_empty()
                 && let Err(err) = self
                     .apply_chunk(
@@ -726,6 +738,19 @@ impl Monitor {
                 recent_events: Vec::new(),
                 scan,
                 domains: Vec::new(),
+                access: self
+                    .store
+                    .access_classification(generated_at, &AccessThresholds::from_config(&cfg))
+                    .unwrap_or_else(|_| AccessDto {
+                        from: generated_at,
+                        to: generated_at,
+                        window_minutes: cfg.access_window_minutes,
+                        window_label: String::new(),
+                        thresholds: AccessThresholds::from_config(&cfg),
+                        by_mac: HashMap::new(),
+                        lan_count: 0,
+                        wifi_count: 0,
+                    }),
                 maintenance,
             });
         }
@@ -830,13 +855,26 @@ impl Monitor {
 
         Ok(Snapshot {
             generated_at,
-            config: cfg,
+            config: cfg.clone(),
             stats,
             devices,
             trend,
             recent_events,
             scan,
             domains,
+            access: self
+                .store
+                .access_classification(generated_at, &AccessThresholds::from_config(&cfg))
+                .unwrap_or_else(|_| AccessDto {
+                    from: generated_at,
+                    to: generated_at,
+                    window_minutes: cfg.access_window_minutes,
+                    window_label: String::new(),
+                    thresholds: AccessThresholds::from_config(&cfg),
+                    by_mac: HashMap::new(),
+                    lan_count: 0,
+                    wifi_count: 0,
+                }),
             maintenance,
         })
     }
