@@ -176,6 +176,7 @@ impl Monitor {
         let mut targets: Vec<IpAddr> = Vec::new();
         let mut active_subnets: Vec<String> = Vec::new();
         let mut arp: HashMap<IpAddr, String> = HashMap::new();
+        let mut gateway_macs: HashSet<String> = HashSet::new();
         let mut arp_counter: u32 = u32::MAX;
         let mut last_invalid_subnets: Option<Vec<String>> = None;
         let mut last_prune_attempt: i64 = 0;
@@ -233,10 +234,13 @@ impl Monitor {
             }
 
             // 被动 ARP 缓存 + Linux 同网段主动 ARP 并行执行，不增加扫描周期耗时。
-            let do_passive_arp =
-                cfg.enable_arp && (arp_counter >= cfg.arp_refresh_every || cycle == 0);
-            let do_active_arp = settings.enable_arp_probe;
+            // 两者共用 arp_refresh_every 轮门控：主动 ARP 若每轮全量广播，
+            // 大网段下会造成持续的广播风暴。
+            let refresh_due = cycle == 0 || arp_counter >= cfg.arp_refresh_every;
+            let do_passive_arp = cfg.enable_arp && refresh_due;
+            let do_active_arp = settings.enable_arp_probe && refresh_due;
             let arp_timeout = settings.arp_probe_timeout_ms;
+            let gw_seed = gateway_macs.clone();
             let mut arp_fut = Box::pin(async {
                 let passive = if do_passive_arp {
                     read_arp_cache().await
@@ -244,7 +248,12 @@ impl Monitor {
                     HashMap::new()
                 };
                 let active = if do_active_arp {
-                    let ignore = arp::gateway_mac(&passive);
+                    // 网关 MAC 过滤不能依赖本轮被动缓存：被动刷新被门控时
+                    // 缓存为空会令代理 ARP 过滤完全失效，故回退到上次记忆值。
+                    let mut ignore = arp::gateway_mac(&passive);
+                    if ignore.is_empty() {
+                        ignore = gw_seed;
+                    }
                     arp::active_arp_probe(&targets, arp_timeout, ignore).await
                 } else {
                     HashMap::new()
@@ -269,12 +278,21 @@ impl Monitor {
             if do_passive_arp {
                 // 每轮以当前系统 ARP 缓存为准整体替换，避免关机设备的旧 MAC 跨轮残留。
                 arp = passive_arp;
-                arp_counter = 0;
+                let gates = arp::gateway_mac(&arp);
+                if !gates.is_empty() {
+                    // 记住最近一次有效网关 MAC，供未刷新轮的主动 ARP 过滤使用。
+                    gateway_macs = gates;
+                }
                 tracing::debug!("ARP 缓存刷新，识别 {} 个 MAC 地址", arp.len());
             } else {
                 arp.clear();
             }
-            arp_counter += 1;
+            if do_passive_arp || do_active_arp {
+                arp_counter = 0;
+            } else {
+                // 防 u32::MAX 初始值在 enable_arp=false 时自增溢出（debug 构建会 panic）。
+                arp_counter = arp_counter.saturating_add(1);
+            }
             // 主动 ARP 的 MAC 仅在本轮生效（arp 每轮已重置），不跨轮累积。
             for (ip, mac) in &active_arp {
                 arp.insert(*ip, mac.clone());

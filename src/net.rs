@@ -129,7 +129,10 @@ impl Prober {
             let mut pinger = client.pinger(ip, PingIdentifier(random::<u16>())).await;
             pinger.timeout(timeout);
             let started = Instant::now();
-            match pinger.ping(PingSequence(1), payload).await {
+            // 序列号必须每次随机：Linux 非特权 socket 上 surge-ping 会丢弃随机
+            // ident，若序列号固定为 1，同 IP 并发探测会因 IdenticalRequests 冲突
+            // 立即失败，可能把在线设备误判为离线。
+            match pinger.ping(PingSequence(random::<u16>()), payload).await {
                 Ok((_, rtt)) => Some((rtt.as_secs_f64() * 1000.0, "icmp")),
                 Err(_) => {
                     let _ = started;
@@ -300,8 +303,10 @@ pub fn expand_targets(subnets: &[String], excluded: &[IpAddr]) -> anyhow::Result
 
 /// 解析系统 ARP 缓存，返回 IP -> MAC 映射。跨平台，无需管理员权限。
 /// Linux 下 net-tools（arp 命令）可能未安装，直接补读 /proc/net/arp。
+/// `arp -a` 子进程可能挂起（PATH 异常、nsswitch 卡顿等），统一套超时，
+/// 避免 spawn_blocking 线程与扫描主循环被永久拖死。
 pub async fn read_arp_cache() -> HashMap<IpAddr, String> {
-    tokio::task::spawn_blocking(|| {
+    let task = tokio::task::spawn_blocking(|| {
         let mut map = HashMap::new();
         if let Ok(output) = Command::new("arp").arg("-a").output()
             && output.status.success()
@@ -313,7 +318,9 @@ pub async fn read_arp_cache() -> HashMap<IpAddr, String> {
                     t.parse::<IpAddr>().ok()
                 });
                 let Some(ip) = ip else { continue };
-                if let Some(mac) = line.split_whitespace().find_map(looks_like_mac) {
+                if let Some(mac) = line.split_whitespace().find_map(looks_like_mac)
+                    && mac != "00:00:00:00:00:00"
+                {
                     map.insert(ip, mac);
                 }
             }
@@ -336,9 +343,18 @@ pub async fn read_arp_cache() -> HashMap<IpAddr, String> {
             }
         }
         map
-    })
-    .await
-    .unwrap_or_default()
+    });
+    match tokio::time::timeout(Duration::from_secs(5), task).await {
+        Ok(Ok(map)) => map,
+        Ok(Err(err)) => {
+            tracing::warn!("读取系统 ARP 缓存任务失败: {err}");
+            HashMap::new()
+        }
+        Err(_) => {
+            tracing::warn!("读取系统 ARP 缓存超时（arp 命令疑似挂起），本轮跳过");
+            HashMap::new()
+        }
+    }
 }
 
 fn looks_like_mac(token: &str) -> Option<String> {

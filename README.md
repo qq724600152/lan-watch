@@ -17,7 +17,7 @@
 - **接入类型标注（LAN / 疑似 WiFi）**：按同一 MAC 合并重叠在线区间后，在所选滚动窗口（默认最近 24 小时，可切换 30 分钟 / 1 小时 / 24 小时 / 7 天）内统计在线率、上线次数与短会话次数。在线率 ≥90% 标注「LAN 接入」；未达 LAN 阈值且上线 ≥3 次或短会话（单次 <10 分钟）≥3 次标注「疑似 WiFi 接入」；其余标注「样本不足」。看板独立卡片、网格悬浮、设备清单与详情弹窗都会显示标注及判定依据（含窗口口径）。
 - **运行时调参**：Web 界面「参数设置」直接修改网段、排除 IP、超时、扫描间隔、并发、端口、离线阈值、历史保留天数等，即时生效并原地写回 `config.toml`（保留原有注释和示例）。修改「历史保留天数」会**立即触发一次清理**，无需等下一轮。
 - **长稳运行与自维护**：默认只保留最近 90 天数据；启动即清理一次，之后按时间最多每 10 分钟清理过期事件、过期使用区间和长期失联设备，并截断 WAL 回收空间。页脚实时显示事件数、使用段数、库大小、保留天数与上次清理结果。WebSocket 断线自动重连 + 轮询兜底。
-- **首次安装登录引导**：首次打开 Web 创建管理员账号与密码（Argon2id 哈希），之后每次新登录都需要账号密码；同一浏览器会话有效期内不再重复验证，退出登录或会话过期后需重新登录。定期清理过期会话，但**不清除任何监控记录、设备信息或配置**。
+- **首次安装登录引导**：首次打开 Web 创建管理员账号与密码（Argon2id 哈希），之后每次新登录都需要账号密码；同一浏览器会话有效期内不再重复验证，退出登录或会话过期后需重新登录。连续登录失败 5 次按账号锁定 1 分钟，防止在线暴力破解。定期清理过期会话，但**不清除任何监控记录、设备信息或配置**。
 - **写入与配置校验**：配置启动时校验 CIDR / 排除 IP 合法性，Web 修改先校验再写回；配置落盘采用临时文件 + 原子替换（失败回退直写），且只写校验后的实际生效值，保留注释。探测延迟写入前做有限值/范围校验，状态变更在单个事务内提交。
 
 ## 构建与运行
@@ -120,7 +120,7 @@ python .\01-fnos-packaging\build_fpk.py
 | `wifi_min_short_sessions` | `3` | 疑似 WiFi：所选窗口内短会话次数下限 |
 | `history_retention_days` | `90` | 历史保留天数；Web 修改后立即清理 |
 | `trend_hours` | `24` | 趋势图展示时长 |
-| `arp_refresh_every` | `3` | ARP 刷新周期（轮） |
+| `arp_refresh_every` | `3` | 被动 ARP 缓存与主动 ARP 探测的刷新周期（轮），主动探测按此门控并逐帧限速 |
 
 扫描目标上限为 65,536 个 IP，避免误配 `/8` 之类超大网段拖垮进程。各参数在启动时还会做范围钳制。`config.toml` 本身带有逐项注释和多网段、排除 IP、端口列表示例，Web 端保存配置只替换对应行，不会抹掉注释。
 
@@ -131,7 +131,7 @@ python .\01-fnos-packaging\build_fpk.py
 | 时间基准 | 涉及阈值 / 判定 |
 | --- | --- |
 | 毫秒 / 秒（实时单次） | `tcp_timeout_ms`、`icmp_timeout_ms`、`arp_probe_timeout_ms`、`offline_check_secs`（看门狗巡检间隔）、失联即时复核超时、`short_session_secs`（单次在线会话长度） |
-| 按扫描轮次（每轮 = `scan_interval_secs` 秒） | `offline_threshold`（连续失败 N 轮判离线）、`arp_refresh_every`（每 N 轮刷新被动 ARP 缓存） |
+| 按扫描轮次（每轮 = `scan_interval_secs` 秒） | `offline_threshold`（连续失败 N 轮判离线）、`arp_refresh_every`（每 N 轮刷新被动/主动 ARP 缓存） |
 | 30 分钟滚动窗口 | IP 网格近期条「刚离线 30 分钟内」（自判定离线时刻起算） |
 | 48 小时滚动窗口 | IP 网格近期条「MAC / 设备变化」 |
 | 坐席占用图所选时段（30 分钟 ~ 7 天，桶粒度 5 / 15 / 30 / 60 分钟） | 四象 80% 在线率分界、长期在线 / 完全在线 / 异常掉线筛选与汇总 |
@@ -143,13 +143,13 @@ python .\01-fnos-packaging\build_fpk.py
 
 - ICMP 使用 `surge-ping` 的非特权 datagram socket，通常无需管理员权限；若系统禁止创建该 socket，会自动降级为 TCP + ARP，日志中会有提示。
 - TCP 探测能发现开放了常见端口的设备；部分设备只响应 ICMP 但无开放端口，此时依赖 ICMP 通道。
-- 被动 ARP 缓存（`arp -a` / `/proc/net/arp`）只反映近期通信过的设备，作为 MAC 补全手段，不作为在线判据，且每轮整体替换避免跨轮残留旧 MAC；Linux 主动 ARP 向同二层网段发 ARP Request 获取真实 MAC 并过滤默认网关/虚拟交换机地址，默认也不单独判在线（若确无代理 ARP 可开启 `arp_probe_mark_online = true`）。主动 ARP 需要 AF_PACKET raw socket（飞牛 FPK 以 root 运行满足），无权限时自动降级为 ICMP/TCP。
-- HTTP 指纹与 mDNS / NetBIOS 主机名属于辅助探查，失败不影响在线状态判定；结果可在网格悬浮与 IP 详情中查看。
+- 被动 ARP 缓存（`arp -a` / `/proc/net/arp`）只反映近期通信过的设备，作为 MAC 补全手段，不作为在线判据，且每轮整体替换避免跨轮残留旧 MAC；Linux 主动 ARP 向同二层网段发 ARP Request 获取真实 MAC 并过滤默认网关/虚拟交换机地址（网关 MAC 记忆跨轮生效，不依赖单轮被动缓存），按 `arp_refresh_every` 门控并逐帧限速发送，默认也不单独判在线（若确无代理 ARP 可开启 `arp_probe_mark_online = true`）。主动 ARP 需要 AF_PACKET raw socket（飞牛 FPK 以 root 运行满足），无权限时自动降级为 ICMP/TCP；读取 `arp -a` 与主动探测均带超时兜底，外部命令挂起不会拖停扫描循环。
+- HTTP 指纹与 mDNS / NetBIOS 主机名属于辅助探查，失败不影响在线状态判定；结果可在网格悬浮与 IP 详情中查看。mDNS / NBNS 应答均校验 txid 与源地址，mDNS 名称解析带压缩指针深度上限与长度上限，畸形/恶意报文不会导致崩溃。
 - 防火墙可能过滤 ICMP 或部分端口；若某些设备长期显示离线但确实在线，可在「参数设置」里调整端口列表或增大超时。
 
 ## HTTP 接口
 
-除 `/api/auth/me`、`/api/setup`、`/api/login` 外，所有 `/api/*` 与 `/ws` 均需有效登录会话；写接口与 `/api/scan` 额外做同源 CSRF 校验。
+除 `/api/auth/me`、`/api/setup`、`/api/login` 外，所有 `/api/*` 与 `/ws` 均需有效登录会话；写接口与 `/api/scan` 额外做同源 CSRF 校验。`/api/login` 连续失败 5 次后按账号锁定 1 分钟（仅内存计数，不落库）；`/ws` 连接建立后每 30 秒复核一次会话，过期或在别处注销会自动断开。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -166,7 +166,7 @@ python .\01-fnos-packaging\build_fpk.py
 | GET | `/api/scan` | 立即触发一轮扫描 |
 | GET | `/api/occupancy?subnet=192.168.1.0/24&minutes=1440&bucket=1800` | 坐席占用点阵四象图数据与汇总（`minutes` 优先，兼容旧 `hours`，范围 5 分钟 ~ 7 天） |
 | GET | `/api/access?minutes=1440` | 接入类型分类（30 分钟 ~ 7 天，默认按 `access_window_minutes`，返回窗口、阈值、按 MAC 的在线率/上线次数/短会话与判定依据） |
-| WS | `/ws` | 实时快照与事件推送 |
+| WS | `/ws` | 实时快照与事件推送（每 30 秒复核会话，过期/注销自动断开） |
 
 `snapshot.access` 与 `/api/access` 返回 `window_label`、`thresholds`、`by_mac`、`lan_count`、`wifi_count`，每条 `by_mac` 含 `kind`（`lan` / `wifi` / `unknown`）、合并后的 `online_ms`、`online_rate`、`online_events`、`short_sessions` 与带窗口口径的 `reason`。分类先判 LAN（在线率 ≥90%），再判疑似 WiFi（多次上线或多次短会话），避免频繁重启的有线设备被误标为 WiFi。
 

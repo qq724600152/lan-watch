@@ -5,7 +5,7 @@ use crate::store::{EventDto, now_ms};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, Method, StatusCode, header};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
@@ -114,7 +114,31 @@ pub fn router(state: AppState) -> Router {
         .route("/style.css", get(style_css))
         .route("/echarts.min.js", get(echarts_js))
         .merge(guarded)
+        .layer(from_fn(security_headers))
         .with_state(state)
+}
+
+/// 基础安全响应头：禁止被嵌入 iframe、禁止 MIME 嗅探、限制 Referrer。
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        header::HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        header::HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    response
 }
 
 fn auth_error(err: AuthError) -> ApiError {
@@ -351,9 +375,15 @@ async fn update_config(
     let file_patch = patch.clone();
     let retention_changed = patch.history_retention_days.is_some();
     let mut cfg = state.monitor.config.write().await;
-    patch.apply(&mut cfg);
-    cfg.validate().map_err(|err| bad_request(err.to_string()))?;
-    Config::save_patch(&state.config_path, &cfg, &file_patch)?;
+    // 先在副本上应用并校验，全部通过后才提交运行时并落盘。
+    // 否则校验失败（如 enable_icmp/enable_tcp 同时为 false）时，
+    // 运行时配置已被污染，下一轮扫描会把全网设备误判离线。
+    let mut next = cfg.clone();
+    patch.apply(&mut next);
+    next.validate()
+        .map_err(|err| bad_request(err.to_string()))?;
+    Config::save_patch(&state.config_path, &next, &file_patch)?;
+    *cfg = next;
     let retention = cfg.history_retention_days;
     drop(cfg);
 
@@ -437,12 +467,23 @@ async fn access_classification(
     Ok(Json(data))
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
+    // 握手时已由 auth_and_csrf_guard 鉴权；把请求头带给连接循环，
+    // 用于会话过期 / 在别处登出后的周期性复核。
+    ws.on_upgrade(move |socket| handle_socket(socket, state, headers))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState) {
+async fn handle_socket(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
     let mut rx = state.monitor.tx.subscribe();
+    // 每 30 秒复核一次会话：升级后的 WebSocket 不能永久绕过登录态。
+    let mut auth_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(30),
+    );
     match state.monitor.snapshot().await {
         Ok(data) => {
             if send_text(
@@ -462,6 +503,19 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
 
     loop {
         tokio::select! {
+            _ = auth_tick.tick() => {
+                match state.auth.authenticate(&headers) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        tracing::debug!("WebSocket 会话已过期或已注销，断开连接");
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!("WebSocket 会话复核失败，断开连接: {err:#}");
+                        break;
+                    }
+                }
+            }
             incoming = rx.recv() => {
                 match incoming {
                     Ok(message) => {

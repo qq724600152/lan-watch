@@ -6,6 +6,7 @@ use rand_core::RngCore;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +21,10 @@ pub const MAX_SESSIONS_PER_USER: usize = 10;
 const CLEANUP_INTERVAL_MS: i64 = 60_000;
 const MIN_PASSWORD_LEN: usize = 8;
 const MAX_PASSWORD_LEN: usize = 256;
+/// 单个账号连续登录失败达到该次数后，锁定 LOGIN_LOCKOUT_MS。
+const MAX_LOGIN_FAILURES: u32 = 5;
+/// 登录失败锁定时长（毫秒）。
+const LOGIN_LOCKOUT_MS: i64 = 60_000;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -70,6 +75,8 @@ pub struct Auth {
     conn: Arc<Mutex<Connection>>,
     dummy_hash: String,
     last_cleanup: Arc<AtomicI64>,
+    /// 登录失败计数（仅内存，不落库）：账号 -> (连续失败次数, 最近失败时间)。
+    failures: Arc<Mutex<HashMap<String, (u32, i64)>>>,
 }
 
 impl Auth {
@@ -111,6 +118,7 @@ impl Auth {
             conn: Arc::new(Mutex::new(conn)),
             dummy_hash,
             last_cleanup: Arc::new(AtomicI64::new(0)),
+            failures: Arc::new(Mutex::new(HashMap::new())),
         };
         auth.cleanup_sessions(now_ms())?;
         Ok(auth)
@@ -198,6 +206,24 @@ impl Auth {
     }
 
     pub fn login(&self, username: &str, password: &str) -> Result<Session, AuthError> {
+        let user = username.trim();
+        let now = now_ms();
+        // 失败限速：连续失败达上限后锁定一段时间，在线暴力破解时
+        // 每账号最多每分钟尝试 5 次（锁定期间不做 Argon2 校验）。
+        {
+            let failures = self
+                .failures
+                .lock()
+                .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
+            if let Some((count, last)) = failures.get(user)
+                && *count >= MAX_LOGIN_FAILURES
+                && now - last < LOGIN_LOCKOUT_MS
+            {
+                return Err(AuthError::Unauthorized(
+                    "登录尝试过于频繁，请 1 分钟后再试".into(),
+                ));
+            }
+        }
         let conn = self
             .conn
             .lock()
@@ -205,7 +231,7 @@ impl Auth {
         let stored: Option<String> = conn
             .query_row(
                 "SELECT password_hash FROM users WHERE username = ?1",
-                params![username.trim()],
+                params![user],
                 |row| row.get(0),
             )
             .optional()?;
@@ -213,11 +239,21 @@ impl Auth {
         let ok = verify_password(password, hash)?;
         drop(conn);
         if !ok || stored.is_none() {
+            let mut failures = self
+                .failures
+                .lock()
+                .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
+            let entry = failures.entry(user.to_string()).or_insert((0, now));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = now;
             return Err(AuthError::Unauthorized("账号或密码错误".into()));
         }
-        let now = now_ms();
+        // 登录成功即清除该账号的失败计数。
+        if let Ok(mut failures) = self.failures.lock() {
+            failures.remove(user);
+        }
         self.maybe_cleanup(now);
-        self.create_session(username.trim(), now)
+        self.create_session(user, now)
     }
 
     pub fn logout(&self, token: &str) -> anyhow::Result<()> {
@@ -268,10 +304,14 @@ impl Auth {
 
     fn maybe_cleanup(&self, now: i64) {
         let last = self.last_cleanup.load(Ordering::Relaxed);
-        if now - last >= CLEANUP_INTERVAL_MS
-            && let Err(err) = self.cleanup_sessions(now)
-        {
-            tracing::warn!("登录会话清理失败: {err}");
+        if now - last >= CLEANUP_INTERVAL_MS {
+            if let Err(err) = self.cleanup_sessions(now) {
+                tracing::warn!("登录会话清理失败: {err}");
+            }
+            // 顺带清理已过锁定窗口的失败计数，避免内存里长期残留。
+            if let Ok(mut failures) = self.failures.lock() {
+                failures.retain(|_, (_, last_at)| now - *last_at < LOGIN_LOCKOUT_MS);
+            }
         }
     }
 
@@ -454,6 +494,35 @@ mod tests {
                 .authenticated
         );
         assert!(!auth.needs_setup().unwrap(), "清理会话不能删除用户");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn login_locks_out_after_repeated_failures() {
+        let (auth, path) = temp_auth("lockout");
+        auth.setup("admin", "StrongPass123!").unwrap();
+        for _ in 0..MAX_LOGIN_FAILURES {
+            assert!(matches!(
+                auth.login("admin", "wrong-password"),
+                Err(AuthError::Unauthorized(_))
+            ));
+        }
+        // 锁定期内即使密码正确也拒绝（不做 Argon2 校验）
+        assert!(matches!(
+            auth.login("admin", "StrongPass123!"),
+            Err(AuthError::Unauthorized(msg)) if msg.contains("频繁")
+        ));
+        // 锁定窗口过后可正常登录，且成功登录会清除失败计数
+        {
+            let mut failures = auth.failures.lock().unwrap();
+            for (_, last) in failures.values_mut() {
+                *last -= LOGIN_LOCKOUT_MS + 1;
+            }
+        }
+        assert!(auth.login("admin", "StrongPass123!").is_ok());
+        assert!(auth.failures.lock().unwrap().is_empty());
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

@@ -13,9 +13,10 @@
   let selectedIp = null;
   let currentDomain = 'all';
   let occupancy = null;
-  let occupancyLoading = false;
+  let occupancySeq = 0;
   let access = null;
-  let accessLoading = false;
+  let accessSeq = 0;
+  let snapshotSeq = 0;
   let appStarted = false;
   let authRequired = false;
   let pollTimer = null;
@@ -441,10 +442,14 @@
   }
 
   async function fetchSnapshot() {
+    const seq = ++snapshotSeq;
     try {
       const response = await fetch('/api/snapshot', { cache: 'no-store' });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      render(await response.json());
+      const data = await response.json();
+      // 丢弃乱序到达的旧响应，避免覆盖更新的数据
+      if (seq !== snapshotSeq) return;
+      render(data);
     } catch (err) {
       console.error('获取快照失败:', err);
     }
@@ -452,12 +457,13 @@
 
   function connectWebSocket() {
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    socket = new WebSocket(`${scheme}//${location.host}/ws`);
-    socket.onopen = () => {
+    const ws = new WebSocket(`${scheme}//${location.host}/ws`);
+    socket = ws;
+    ws.onopen = () => {
       $('live-chip').classList.remove('offline');
       $('live-text').textContent = '实时连接';
     };
-    socket.onmessage = (event) => {
+    ws.onmessage = (event) => {
       try {
         const message = JSON.parse(event.data);
         if (message.type === 'snapshot') render(message.data);
@@ -465,7 +471,8 @@
         console.error('解析推送消息失败:', err);
       }
     };
-    socket.onclose = () => {
+    ws.onclose = () => {
+      if (socket !== ws) return; // 已被新连接取代，忽略旧连接的关闭事件
       $('live-chip').classList.add('offline');
       $('live-text').textContent = authRequired ? '登录已失效' : '重连中…';
       clearTimeout(reconnectTimer);
@@ -477,7 +484,9 @@
         .catch(() => {});
       reconnectTimer = setTimeout(connectWebSocket, 3000);
     };
-    socket.onerror = () => socket.close();
+    // 闭包引用本实例：若旧连接的 error 在新连接建立后才触发，
+    // 直接读全局 socket 会误关新连接（或在已置 null 时抛异常）。
+    ws.onerror = () => ws.close();
   }
 
   function fillConfigForm(config) {
@@ -489,7 +498,7 @@
     form.elements.icmp_timeout_ms.value = config.icmp_timeout_ms;
     form.elements.concurrency.value = config.concurrency;
     form.elements.offline_threshold.value = config.offline_threshold;
-    form.elements.ports.value = config.ports.join(',');
+    form.elements.ports.value = (config.ports || []).join(',');
     form.elements.enable_icmp.checked = config.enable_icmp;
     form.elements.enable_tcp.checked = config.enable_tcp;
     form.elements.enable_arp.checked = config.enable_arp;
@@ -578,13 +587,19 @@
     const button = $('btn-scan');
     button.disabled = true;
     button.textContent = '扫描中…';
-    try { await fetch('/api/scan'); } catch (err) { console.error(err); }
+    try {
+      const response = await fetch('/api/scan');
+      if (!response.ok && response.status !== 401) {
+        console.error(`触发扫描失败: HTTP ${response.status}`);
+      }
+    } catch (err) { console.error(err); }
     setTimeout(() => { button.disabled = false; button.textContent = '立即扫描'; }, 1200);
   }
 
   function fetchOccupancy() {
-    if (occupancyLoading) return;
-    occupancyLoading = true;
+    // 用递增序号丢弃过期响应：切换时间范围时，慢的旧请求晚到
+    // 不得覆盖新选择的结果。
+    const seq = ++occupancySeq;
     const params = new URLSearchParams({
       minutes: $('occ-range').value,
       bucket: $('occ-bucket').value,
@@ -596,11 +611,11 @@
         return response.json();
       })
       .then((data) => {
+        if (seq !== occupancySeq) return;
         occupancy = data;
         renderOccupancy();
       })
-      .catch((err) => console.error('获取占用图失败:', err))
-      .finally(() => { occupancyLoading = false; });
+      .catch((err) => console.error('获取占用图失败:', err));
   }
 
   function filteredOccupancyRows() {
@@ -705,8 +720,7 @@
   }
 
   function fetchAccess() {
-    if (accessLoading) return;
-    accessLoading = true;
+    const seq = ++accessSeq;
     const params = new URLSearchParams({ minutes: $('access-range').value });
     fetch(`/api/access?${params}`, { cache: 'no-store' })
       .then((response) => {
@@ -714,6 +728,7 @@
         return response.json();
       })
       .then((data) => {
+        if (seq !== accessSeq) return;
         access = data;
         renderAccess();
         if (snapshot) {
@@ -725,8 +740,7 @@
           }
         }
       })
-      .catch((err) => console.error('获取接入分类失败:', err))
-      .finally(() => { accessLoading = false; });
+      .catch((err) => console.error('获取接入分类失败:', err));
   }
 
   function renderAccess() {
@@ -881,6 +895,8 @@
       ]);
       const history = await historyResponse.json();
       const usage = await usageResponse.json();
+      // 期间用户已切换到其它设备时，丢弃本次慢响应，避免详情被改回旧设备
+      if (selectedIp !== device.ip) return;
       if (historyResponse.ok && snapshot) {
         const fresh = { ...device };
         renderDetail(fresh, history.events);
@@ -1073,7 +1089,11 @@
       startApp(result.data.username);
     });
     $('btn-logout').addEventListener('click', async () => {
-      await postAuth('/api/logout', {});
+      const result = await postAuth('/api/logout', {});
+      if (!result.ok) {
+        // 注销失败（如会话已失效）时不阻塞，仍回到登录页
+        console.error('注销请求失败:', result.data);
+      }
       location.reload();
     });
   }

@@ -32,9 +32,26 @@ pub async fn active_arp_probe(
     if targets.is_empty() || timeout_ms == 0 {
         return HashMap::new();
     }
-    tokio::task::spawn_blocking(move || linux_probe(&targets, timeout_ms, &ignore_macs))
-        .await
-        .unwrap_or_default()
+    // 超时在内部钳制为 80~3000ms；外层再加发包 pacing 与兜底余量，
+    // 确保 linux_probe 即使异常也不会把扫描主循环永久卡住。
+    let wait = Duration::from_millis(timeout_ms.clamp(80, 3_000) + 1_500)
+        .saturating_add(Duration::from_micros(targets.len() as u64 * 100));
+    match tokio::time::timeout(
+        wait,
+        tokio::task::spawn_blocking(move || linux_probe(&targets, timeout_ms, &ignore_macs)),
+    )
+    .await
+    {
+        Ok(Ok(map)) => map,
+        Ok(Err(err)) => {
+            tracing::warn!("主动 ARP 探测任务失败: {err}");
+            HashMap::new()
+        }
+        Err(_) => {
+            tracing::warn!("主动 ARP 探测超时，本轮跳过");
+            HashMap::new()
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -180,10 +197,22 @@ fn linux_probe(
         tracing::debug!("主动 ARP 需要 raw socket 权限，已跳过（将使用 ICMP/TCP）");
         return HashMap::new();
     }
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags >= 0 {
-        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    // RAII 守卫：任何提前 return / panic 路径都不会泄漏 raw socket fd。
+    struct FdGuard(i32);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            unsafe { libc::close(self.0) };
+        }
     }
+    let fd = FdGuard(fd);
+    let flags = unsafe { libc::fcntl(fd.0, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd.0, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        // 非阻塞设置失败时 recvfrom 会无限期挂起，直接放弃本轮探测。
+        tracing::warn!("主动 ARP 设置非阻塞模式失败，跳过本轮探测");
+        return HashMap::new();
+    }
+    // 防 Instant + Duration 溢出 panic（调用方可能传入任意大值）。
+    let timeout_ms = timeout_ms.clamp(80, 3_000);
 
     let interfaces = local_interfaces();
     let mut wanted: HashSet<Ipv4Addr> = HashSet::new();
@@ -198,7 +227,6 @@ fn linux_probe(
     }
     let mut found: HashMap<IpAddr, String> = HashMap::new();
     if wanted.is_empty() {
-        unsafe { libc::close(fd) };
         return found;
     }
 
@@ -218,7 +246,7 @@ fn linux_probe(
         addr.sll_addr[0..6].copy_from_slice(&[0xff; 6]);
         unsafe {
             libc::sendto(
-                fd,
+                fd.0,
                 frame.as_ptr() as *const libc::c_void,
                 frame.len(),
                 0,
@@ -226,6 +254,8 @@ fn linux_probe(
                 std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
             );
         }
+        // 逐帧 pacing：大网段下避免微秒级连发广播帧冲击交换机与低端设备。
+        std::thread::sleep(Duration::from_micros(100));
     }
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -233,7 +263,7 @@ fn linux_probe(
     while Instant::now() < deadline && found.len() < wanted.len() {
         let len = unsafe {
             libc::recvfrom(
-                fd,
+                fd.0,
                 buf.as_mut_ptr() as *mut libc::c_void,
                 buf.len(),
                 0,
@@ -283,7 +313,6 @@ fn linux_probe(
         }
         found.entry(IpAddr::V4(sender_ip)).or_insert(mac);
     }
-    unsafe { libc::close(fd) };
     if !found.is_empty() {
         tracing::debug!("主动 ARP 发现 {} 台同网段设备", found.len());
     }

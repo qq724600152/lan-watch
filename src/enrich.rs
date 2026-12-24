@@ -92,7 +92,8 @@ pub async fn http_fingerprint(ip: IpAddr, open_ports: &[u16]) -> Option<String> 
 pub async fn mdns_hostname(ip: IpAddr) -> Option<String> {
     let IpAddr::V4(v4) = ip else { return None };
     let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
-    let packet = build_mdns_ptr_query(v4, random::<u16>());
+    let txid = random::<u16>();
+    let packet = build_mdns_ptr_query(v4, txid);
     socket
         .send_to(
             &packet,
@@ -101,11 +102,17 @@ pub async fn mdns_hostname(ip: IpAddr) -> Option<String> {
         .await
         .ok()?;
     let mut buf = [0u8; 1024];
-    let n = tokio::time::timeout(Duration::from_millis(400), socket.recv(&mut buf))
+    let (n, src) = tokio::time::timeout(Duration::from_millis(400), socket.recv_from(&mut buf))
         .await
         .ok()?
         .ok()?;
-    if n < 12 || u16::from_be_bytes([buf[2], buf[3]]) & 0x8000 == 0 {
+    // 只接受 txid 匹配、QR=1 且源地址为被查询 IP 的应答，
+    // 防止任意 UDP 报文（伪造/畸形包）被当作 mDNS 应答解析。
+    if n < 12
+        || u16::from_be_bytes([buf[0], buf[1]]) != txid
+        || u16::from_be_bytes([buf[2], buf[3]]) & 0x8000 == 0
+        || src.ip() != IpAddr::V4(v4)
+    {
         return None;
     }
     let answers = u16::from_be_bytes([buf[6], buf[7]]) as usize;
@@ -127,8 +134,10 @@ pub async fn mdns_hostname(ip: IpAddr) -> Option<String> {
         let qtype = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
         let rdlen = u16::from_be_bytes([buf[offset + 8], buf[offset + 9]]) as usize;
         offset += 10;
+        // rdlen 由报文声明，必须先确认落在缓冲区内再切片，否则 &data[..limit] 越界 panic。
         if qtype == 12
             && offset < n
+            && rdlen <= n - offset
             && let Some(name) = read_name(&buf[..n], offset, offset + rdlen)
         {
             let cleaned = name.trim_end_matches('.');
@@ -177,11 +186,12 @@ pub async fn nbns_hostname(ip: IpAddr) -> Option<String> {
         .await
         .ok()?;
     let mut buf = [0u8; 1024];
-    let n = tokio::time::timeout(Duration::from_millis(400), socket.recv(&mut buf))
+    let (n, src) = tokio::time::timeout(Duration::from_millis(400), socket.recv_from(&mut buf))
         .await
         .ok()?
         .ok()?;
-    if n < 63 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+    // 只接受 txid 匹配且源地址为被查询 IP 的应答，防止伪造设备名。
+    if n < 63 || u16::from_be_bytes([buf[0], buf[1]]) != txid || src.ip() != ip {
         return None;
     }
     let count = buf[62] as usize;
@@ -201,8 +211,20 @@ pub async fn nbns_hostname(ip: IpAddr) -> Option<String> {
     None
 }
 
-fn skip_name(data: &[u8], mut offset: usize) -> Option<(String, usize)> {
+fn skip_name(data: &[u8], offset: usize) -> Option<(String, usize)> {
+    skip_name_at(data, offset, 0)
+}
+
+/// 解析 DNS 名称（含压缩指针）。递归深度设上限：恶意/畸形报文可构造
+/// 自指针或 A→B→A 环，无界递归会栈溢出并直接 abort 整个进程。
+fn skip_name_at(data: &[u8], mut offset: usize, depth: u32) -> Option<(String, usize)> {
+    const MAX_DEPTH: u32 = 32;
+    const MAX_NAME_LEN: usize = 255;
+    if depth > MAX_DEPTH {
+        return None;
+    }
     let mut labels = Vec::new();
+    let mut total = 0usize;
     loop {
         if offset >= data.len() {
             return None;
@@ -210,7 +232,7 @@ fn skip_name(data: &[u8], mut offset: usize) -> Option<(String, usize)> {
         let len = data[offset];
         if len & 0xc0 == 0xc0 {
             let ptr = (((len & 0x3f) as usize) << 8) | (*data.get(offset + 1)? as usize);
-            let (tail, _) = skip_name(data, ptr)?;
+            let (tail, _) = skip_name_at(data, ptr, depth + 1)?;
             labels.push(tail);
             return Some((labels.join("."), offset + 2));
         }
@@ -219,6 +241,10 @@ fn skip_name(data: &[u8], mut offset: usize) -> Option<(String, usize)> {
         }
         let end = offset + 1 + len as usize;
         if end > data.len() {
+            return None;
+        }
+        total += len as usize + 1;
+        if total > MAX_NAME_LEN {
             return None;
         }
         labels.push(String::from_utf8_lossy(&data[offset + 1..end]).to_string());
@@ -244,5 +270,47 @@ mod tests {
         assert_eq!(&packet[0..2], &[0x12, 0x34]);
         assert_eq!(&packet[12..21], &[1, 20, 1, 1, 1, 168, 1, 192, 7]);
         assert!(packet.ends_with(&[0x00, 0x0c, 0x00, 0x01]));
+    }
+
+    #[test]
+    fn skip_name_resolves_compression_pointer() {
+        // offset 4 处的指针指向 offset 0 的 "hi"
+        let data = [2, b'h', b'i', 0, 0xC0, 0x00];
+        let (name, next) = skip_name(&data, 4).unwrap();
+        assert_eq!(name, "hi");
+        assert_eq!(next, 6);
+    }
+
+    #[test]
+    fn skip_name_rejects_self_referencing_pointer() {
+        // 自指针（C0 00 指向自身）必须返回 None，而不是无限递归栈溢出
+        let data = [0xC0, 0x00];
+        assert!(skip_name(&data, 0).is_none());
+    }
+
+    #[test]
+    fn skip_name_rejects_pointer_loop() {
+        // A→B→A 环：offset 0 指向 2，offset 2 指向 0
+        let data = [0xC0, 0x02, 0xC0, 0x00];
+        assert!(skip_name(&data, 0).is_none());
+    }
+
+    #[test]
+    fn skip_name_rejects_truncated_label() {
+        // 标签长度超出报文剩余部分
+        let data = [5, b'a', b'b'];
+        assert!(skip_name(&data, 0).is_none());
+    }
+
+    #[test]
+    fn skip_name_rejects_oversized_name() {
+        // 超过 255 字节上限的畸形域名
+        let mut data = Vec::new();
+        for _ in 0..40 {
+            data.push(8);
+            data.extend_from_slice(b"abcdefgh");
+        }
+        data.push(0);
+        assert!(skip_name(&data, 0).is_none());
     }
 }
