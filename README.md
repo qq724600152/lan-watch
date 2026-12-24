@@ -165,7 +165,7 @@ python .\01-fnos-packaging\build_fpk.py
 | PUT | `/api/config` | 运行时修改阈值 |
 | GET | `/api/scan` | 立即触发一轮扫描 |
 | GET | `/api/occupancy?subnet=192.168.1.0/24&minutes=1440&bucket=1800` | 坐席占用点阵四象图数据与汇总（`minutes` 优先，兼容旧 `hours`，范围 5 分钟 ~ 7 天） |
-| GET | `/api/access?minutes=1440` | 接入类型分类（30 分钟 ~ 7 天，默认按 `access_window_minutes`，返回窗口、阈值、按 MAC 的在线率/上线次数/短会话与判定依据） |
+| GET | `/api/access?minutes=1440&subnet=192.168.1.0/24` | 接入类型分类（30 分钟 ~ 7 天，默认按 `access_window_minutes`，可按域网段过滤，返回窗口、阈值、按 MAC 的在线率/上线次数/短会话与判定依据） |
 | WS | `/ws` | 实时快照与事件推送（每 30 秒复核会话，过期/注销自动断开） |
 
 `snapshot.access` 与 `/api/access` 返回 `window_label`、`thresholds`、`by_mac`、`lan_count`、`wifi_count`，每条 `by_mac` 含 `kind`（`lan` / `wifi` / `unknown`）、合并后的 `online_ms`、`online_rate`、`online_events`、`short_sessions` 与带窗口口径的 `reason`。分类先判 LAN（在线率 ≥90%），再判疑似 WiFi（多次上线或多次短会话），避免频繁重启的有线设备被误标为 WiFi。
@@ -174,7 +174,9 @@ python .\01-fnos-packaging\build_fpk.py
 
 ## 数据
 
-监控数据写入 `data/lan-watch.db`（WAL 模式），登录认证独立存放在 `data/lan-watch-auth.db`（用户与会话；会话令牌仅存 SHA-256 哈希，密码为 Argon2id 哈希），两者互不干扰。`events` 表只保存状态变更（不是每轮探测都写），`devices` 表保存当前状态与累计指标，`ip_usage` 表保存 IP/MAC 使用时间区间（长期在线只更新最近探测时间，不重复插行）。启动即清理一次，之后按时间最多每 10 分钟按 `history_retention_days` 清理过期事件/区间/失联设备并截断 WAL，同时清理过期登录会话；Web 修改保留天数会立即清理监控数据。趋势与占用图按查询时间窗口读取事件并用窗口前最后状态做基线，因此历史量很大时也只处理窗口内数据。
+监控数据写入 `data/lan-watch.db`（WAL 模式），登录认证独立存放在 `data/lan-watch-auth.db`（用户与会话；会话令牌仅存 SHA-256 哈希，密码为 Argon2id 哈希），两者互不干扰。`events` 表只保存状态变更（不是每轮探测都写），`devices` 表保存当前状态与累计指标，`ip_usage` 表保存 IP/MAC 使用时间区间（长期在线只更新最近探测时间，不重复插行）。启动即清理一次，之后按时间最多每 10 分钟按 `history_retention_days` 清理过期事件/区间/失联设备并截断 WAL，同时清理过期登录会话；Web 修改保留天数会立即清理监控数据。
+
+一致性与长稳保障：所有事件时间戳经单调时钟处理，系统 NTP 回拨不会颠倒事件顺序；进程退出、重启与网段变更都会把遗留在线会话结算到最后一次成功探测时刻，停机时间不计入在线账；复核探测成功会清零连续失败计数，避免偶发丢包误判离线。清理时会为长期在线设备补保留期边界的 online 锚点并同步清除孤儿 `ip_usage`，`VACUUM` 仅在锁空闲时机会执行，不阻塞实时读写；快照推送节流、统计由清理周期刷新，确认失败并发复核。趋势、占用图与接入分类的查询窗口均被限制在保留期内；事件窗口超上限时保留最新事件并前移窗口/重算基线，不会丢失最新状态。前端表格与 IP 网格按 key 复用 DOM、图表增量 merge 更新、同帧渲染合并与 resize 防抖，详情历史独立缓存不被快照降级覆盖。
 
 ## 开发检查
 

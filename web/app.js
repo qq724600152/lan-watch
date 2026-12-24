@@ -23,6 +23,32 @@
   let occTimer = null;
   const nativeFetch = window.fetch.bind(window);
   const charts = {};
+  const detailHistory = new Map();
+  const tableRows = new Map();
+  const gridGroups = new Map();
+  const gridCells = new Map();
+  const pendingTimers = new Set();
+  let lastTableData = null;
+  let lastDomainKey = null;
+  let lastAccessKey = null;
+  let lastOccupancyKey = null;
+  let sortState = { key: 'ip', dir: 1 };
+  let renderQueued = false;
+  let latestRenderData = null;
+  let lastAccessSignature = '';
+
+  // 数字归一化：后端字段缺失或异常时不能直出 NaN% / undefinedms。
+  const num = (v, fallback = 0) => Number.isFinite(Number(v)) ? Number(v) : fallback;
+  const pct = (v) => Number.isFinite(Number(v)) ? `${(Number(v) * 100).toFixed(1)}%` : '--';
+  const trackTimer = (fn, ms) => {
+    const id = setTimeout(() => { pendingTimers.delete(id); fn(); }, ms);
+    pendingTimers.add(id);
+    return id;
+  };
+  const clearTrackedTimers = () => {
+    for (const id of pendingTimers) clearTimeout(id);
+    pendingTimers.clear();
+  };
 
   const axisStyle = {
     axisLine: { lineStyle: { color: '#33405c' } },
@@ -33,12 +59,40 @@
     backgroundColor: '#141b2e', borderColor: '#33405c',
     textStyle: { color: '#e7edf8', fontSize: 12 },
   };
+  const trendGradient = new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+    { offset: 0, color: 'rgba(64,201,255,.35)' },
+    { offset: 1, color: 'rgba(64,201,255,0)' },
+  ]);
+  const occMarkArea = {
+    silent: true,
+    data: [
+      [{ xAxis: 80, yAxis: 0.5, itemStyle: { color: 'rgba(47,224,166,.05)' } }, { xAxis: 100, yAxis: 1.5 }],
+      [{ xAxis: 0, yAxis: 0.5, itemStyle: { color: 'rgba(167,139,250,.05)' } }, { xAxis: 80, yAxis: 1.5 }],
+      [{ xAxis: 80, yAxis: -0.5, itemStyle: { color: 'rgba(255,190,92,.05)' } }, { xAxis: 100, yAxis: 0.5 }],
+      [{ xAxis: 0, yAxis: -0.5, itemStyle: { color: 'rgba(140,154,180,.05)' } }, { xAxis: 80, yAxis: 0.5 }],
+    ],
+  };
+  const occMarkLine = {
+    silent: true, symbol: 'none',
+    lineStyle: { color: 'rgba(140,154,180,.55)', type: 'dashed', width: 1 },
+    label: { show: false },
+    data: [{ xAxis: 80 }, { yAxis: 0.5 }],
+  };
+
+  // 图表高频更新一律走 merge，保留 legend / dataZoom 状态并避免入场动画重播。
+  const chartUpdate = { notMerge: false };
+
+  function resizeCharts() {
+    for (const chart of Object.values(charts)) {
+      const dom = chart.getDom();
+      if (dom?.isConnected && dom.clientWidth > 0 && dom.clientHeight > 0) chart.resize();
+    }
+  }
 
   function initCharts() {
     charts.status = echarts.init($('chart-status'), null, { renderer: 'canvas' });
     charts.uptime = echarts.init($('chart-uptime'), null, { renderer: 'canvas' });
     charts.trend = echarts.init($('chart-trend'), null, { renderer: 'canvas' });
-    charts.device = echarts.init($('chart-device'), null, { renderer: 'canvas' });
     charts.occupancy = echarts.init($('chart-occupancy'), null, { renderer: 'canvas' });
     charts.uptime.on('click', (params) => {
       const device = snapshot?.devices.find((d) => d.ip === params.name);
@@ -50,10 +104,30 @@
         || (rawSnapshot?.devices || []).find((d) => d.ip === ip);
       if (device) openDetail(device);
     });
-    window.addEventListener('resize', () => Object.values(charts).forEach((chart) => {
-      const dom = chart.getDom();
-      if (dom?.isConnected && dom.clientWidth > 0 && dom.clientHeight > 0) chart.resize();
-    }));
+    // 详情弹窗初始为 hidden，0×0 初始化会有警告；改为首次打开详情时懒初始化。
+    let raf = 0;
+    window.addEventListener('resize', () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(resizeCharts);
+    });
+    if (typeof ResizeObserver !== 'undefined') {
+      let roTimer = 0;
+      const ro = new ResizeObserver(() => {
+        clearTimeout(roTimer);
+        roTimer = setTimeout(resizeCharts, 120);
+      });
+      for (const id of ['chart-status', 'chart-uptime', 'chart-trend', 'chart-occupancy', 'chart-device']) {
+        ro.observe($(id));
+      }
+    }
+    window.addEventListener('pagehide', () => Object.values(charts).forEach((chart) => chart.dispose()));
+  }
+
+  function ensureDeviceChart() {
+    if (!charts.device) {
+      charts.device = echarts.init($('chart-device'), null, { renderer: 'canvas' });
+    }
+    charts.device.resize();
   }
 
   function fmtDuration(ms) {
@@ -84,7 +158,7 @@
   }
 
   function fmtLatency(ms) {
-    return ms == null ? '--' : `${ms.toFixed(1)} ms`;
+    return Number.isFinite(Number(ms)) ? `${Number(ms).toFixed(1)} ms` : '--';
   }
 
   // 点阵四象图：在线率取「已知时间桶中在线的比例」；80% 为长期/偶发分界。
@@ -128,14 +202,24 @@
   }
 
   function updateDomainOptions(data) {
+    const names = ['all', ...(data.domains || []).map((domain) => domain.name)];
+    const key = names.join('\0');
     const select = $('domain-select');
-    const names = (data.domains || []).map((domain) => domain.name);
-    const options = ['all', ...names];
-    if (options.includes(currentDomain) === false) currentDomain = 'all';
-    select.innerHTML = options
-      .map((value) => `<option value="${esc(value)}">${value === 'all' ? '全部域' : esc(value)}</option>`)
-      .join('');
+    const prev = currentDomain;
+    if (key === lastDomainKey) {
+      if (select.value !== currentDomain) select.value = currentDomain;
+      return;
+    }
+    lastDomainKey = key;
+    if (!names.includes(currentDomain)) currentDomain = 'all';
+    // 仅在域集合真正变化时重建，避免下拉展开期间被推送收起。
+    select.replaceChildren(...names.map((value) => new Option(value === 'all' ? '全部域' : value, value)));
     select.value = currentDomain;
+    // 域被删除导致静默回退时，补拉按域数据，避免旧域面板残留。
+    if (prev !== currentDomain && appStarted) {
+      fetchOccupancy();
+      fetchAccess();
+    }
   }
 
   function domainData(data) {
@@ -154,18 +238,20 @@
   }
 
   function renderKpis(data) {
-    $('kpi-online').textContent = data.stats.online;
-    $('kpi-total').textContent = data.stats.total;
-    $('kpi-targets').textContent = data.scan.targets;
-    $('kpi-rate').textContent = `${(data.stats.online_rate * 100).toFixed(1)}%`;
-    $('kpi-uptime').textContent = fmtDuration(data.stats.total_online_ms);
-    $('kpi-duration').textContent = `${data.scan.duration_ms}ms`;
-    $('kpi-cycle').textContent = data.scan.cycles;
-    $('kpi-interval').textContent = data.config.scan_interval_secs;
-    $('kpi-online-sub').textContent = `${data.stats.offline} 台离线`;
+    const s = data.stats || {};
+    const scan = data.scan || {};
+    $('kpi-online').textContent = num(s.online);
+    $('kpi-total').textContent = num(s.total);
+    $('kpi-targets').textContent = num(scan.targets);
+    $('kpi-rate').textContent = pct(s.online_rate);
+    $('kpi-uptime').textContent = fmtDuration(num(s.total_online_ms));
+    $('kpi-duration').textContent = `${num(scan.duration_ms)}ms`;
+    $('kpi-cycle').textContent = num(scan.cycles);
+    $('kpi-interval').textContent = num(data.config?.scan_interval_secs);
+    $('kpi-online-sub').textContent = `${num(s.offline)} 台离线`;
     $('last-update').textContent = fmtTime(data.generated_at);
     $('subnet-info').textContent = currentDomain === 'all'
-      ? `全部域：${(data.scan.subnets || []).join(', ') || '自动检测'}`
+      ? `全部域：${(scan.subnets || []).join(', ') || '未配置'}`
       : `当前域：${currentDomain}`;
   }
 
@@ -183,8 +269,9 @@
   }
 
   function renderStatusChart(data) {
-    const { online, offline } = data.stats;
+    const s = data.stats || {};
     charts.status.setOption({
+      animation: false,
       tooltip: { ...tooltipStyle, trigger: 'item', formatter: '{b}: {c} 台 ({d}%)' },
       legend: { bottom: 4, textStyle: { color: '#8c9ab4' }, itemWidth: 10, itemHeight: 10 },
       series: [{
@@ -193,106 +280,178 @@
         label: { show: true, color: '#e7edf8', formatter: '{b}\n{c}', fontSize: 12 },
         labelLine: { lineStyle: { color: '#33405c' } },
         data: [
-          { value: online, name: '在线', itemStyle: { color: '#2fe0a6' } },
-          { value: offline, name: '离线', itemStyle: { color: '#ff6b7a' } },
+          { value: num(s.online), name: '在线', itemStyle: { color: '#2fe0a6' } },
+          { value: num(s.offline), name: '离线', itemStyle: { color: '#ff6b7a' } },
         ],
       }],
-    }, true);
+    }, chartUpdate);
   }
 
   function renderUptimeChart(data) {
-    const top = [...data.devices]
-      .sort((a, b) => b.total_online_ms - a.total_online_ms)
+    const top = [...(data.devices || [])]
+      .sort((a, b) => num(b.total_online_ms) - num(a.total_online_ms))
       .slice(0, 10)
       .reverse();
     charts.uptime.setOption({
+      animation: false,
       grid: { left: 96, right: 56, top: 12, bottom: 22 },
       tooltip: { ...tooltipStyle, trigger: 'axis', axisPointer: { type: 'shadow' }, formatter: (items) => {
         const item = items[0];
         const device = data.devices.find((d) => d.ip === item.name);
         return `${esc(item.name)}<br/>累计在线：<b>${fmtDuration(item.value)}</b>` +
-          (device ? `<br/>可用率：${(device.availability * 100).toFixed(1)}%` : '');
+          (device ? `<br/>可用率：${esc(pct(device.availability))}` : '');
       } },
       xAxis: { type: 'value', ...axisStyle, axisLabel: { ...axisLabel(), formatter: (v) => fmtDuration(v) } },
       yAxis: { type: 'category', data: top.map((d) => d.ip), ...axisStyle, splitLine: { show: false } },
       series: [{
         type: 'bar', barWidth: 14,
         itemStyle: { borderRadius: [0, 6, 6, 0], color: (p) => top[p.dataIndex]?.online ? '#2fe0a6' : '#7f8da8' },
-        data: top.map((d) => d.total_online_ms),
+        data: top.map((d) => num(d.total_online_ms)),
       }],
-    }, true);
+    }, chartUpdate);
   }
 
   function axisLabel() { return { color: '#8c9ab4', fontSize: 11 }; }
 
   function renderTrendChart(data) {
-    const trend = data.trend;
-    const points = trend.counts.map((count, i) => [
-      trend.from + i * trend.bucket_ms,
-      count,
+    const trend = data.trend || { counts: [], from: 0, bucket_ms: 0 };
+    const points = (trend.counts || []).map((count, i) => [
+      num(trend.from) + i * num(trend.bucket_ms),
+      num(count),
     ]);
-    $('trend-range').textContent = `近 ${data.config.trend_hours} 小时`;
+    $('trend-range').textContent = `近 ${num(data.config?.trend_hours)} 小时`;
     charts.trend.setOption({
+      animation: false,
       grid: { left: 38, right: 18, top: 18, bottom: 26 },
       tooltip: { ...tooltipStyle, trigger: 'axis', formatter: (items) => {
         const item = items[0];
-        return `${fmtDateTime(item.value[0])}<br/>在线数：<b>${item.value[1]}</b>`;
+        return `${fmtDateTime(item.value[0])}<br/>在线数：<b>${esc(num(item.value[1]))}</b>`;
       } },
       xAxis: { type: 'time', ...axisStyle, axisLabel: { ...axisLabel(), formatter: (v) => fmtDateTime(v) } },
       yAxis: { type: 'value', minInterval: 1, ...axisStyle },
       series: [{
         type: 'line', data: points, smooth: true, showSymbol: false,
         lineStyle: { color: '#40c9ff', width: 2 },
-        areaStyle: { color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-          { offset: 0, color: 'rgba(64,201,255,.35)' },
-          { offset: 1, color: 'rgba(64,201,255,0)' },
-        ]) },
+        areaStyle: { color: trendGradient },
         markPoint: { symbol: 'circle', symbolSize: 0, data: [] },
       }],
-    }, true);
+    }, chartUpdate);
   }
 
   function renderEvents(data) {
-    const events = [...data.recent_events].sort((a, b) => b.ts - a.ts).slice(0, 80);
+    const feed = $('event-feed');
+    const events = [...(data.recent_events || [])]
+      .sort((a, b) => num(b.ts) - num(a.ts))
+      .slice(0, 80);
+    const sig = events.map((event) => `${event.ts}|${event.ip}|${event.kind}`).join(';');
+    if (sig === feed.dataset.sig) return;
+    const scroll = feed.scrollTop;
+    feed.dataset.sig = sig;
     if (!events.length) {
-      $('event-feed').innerHTML = '<div class="empty">等待状态变更事件…</div>';
+      feed.innerHTML = '<div class="empty">等待状态变更事件…</div>';
       return;
     }
-    $('event-feed').innerHTML = events.map((event) => `
+    feed.innerHTML = events.map((event) => `
       <div class="event-row">
         <span class="event-time">${esc(fmtTime(event.ts))}</span>
         <span class="event-ip mono">${esc(event.ip)}</span>
         <span class="event-badge ${event.kind === 'online' ? 'on' : 'off'}">${event.kind === 'online' ? '上线' : '离线'}</span>
         <span class="event-lat">${event.kind === 'online' ? esc(fmtLatency(event.latency_ms)) : ''}</span>
       </div>`).join('');
+    feed.scrollTop = scroll;
+  }
+
+  function tableCellHtml(d, key) {
+    switch (key) {
+      case 'ip': return esc(d.ip);
+      case 'mac': return `${esc(d.mac || '--')} ${accessBadgeHtml(d.mac)}`;
+      case 'hostname': return esc(d.hostname || '--');
+      case 'status': return `<span class="status ${d.online ? 'on' : 'off'}">${d.online ? '在线' : '离线'}</span>`;
+      case 'latency': return esc(fmtLatency(d.latency_ms));
+      case 'method': return esc(({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[d.method] || '--');
+      case 'uptime': return esc(fmtDuration(d.total_online_ms));
+      case 'availability': return esc(pct(d.availability));
+      case 'sessions': return esc(num(d.sessions));
+      case 'last_seen': return esc(fmtTime(d.last_seen));
+      default: return '';
+    }
+  }
+
+  function setCell(td, key, html) {
+    if (td.dataset.val !== html) {
+      td.dataset.val = html;
+      td.innerHTML = html;
+    }
   }
 
   function renderTable(data) {
+    const body = $('device-list-body');
     const keyword = $('search').value.trim().toLowerCase();
     const status = $('filter-status').value;
-    const rows = data.devices.filter((device) => {
+    const devices = data.devices || [];
+    const rows = devices.filter((device) => {
       if (status !== 'all' && (status === 'online') !== device.online) return false;
       if (!keyword) return true;
       return [device.ip, device.mac, device.hostname].some((v) => String(v || '').toLowerCase().includes(keyword));
     });
-    $('device-count').textContent = `${rows.length} / ${data.devices.length} 条`;
+    const cmpVal = (d, key) => {
+      switch (key) {
+        case 'ip': return d.ip;
+        case 'mac': return d.mac || '';
+        case 'hostname': return d.hostname || '';
+        case 'status': return d.online ? 1 : 0;
+        case 'latency': return num(d.latency_ms, -1);
+        case 'method': return d.method || '';
+        case 'uptime': return num(d.total_online_ms);
+        case 'availability': return num(d.availability);
+        case 'sessions': return num(d.sessions);
+        case 'last_seen': return num(d.last_seen);
+        default: return 0;
+      }
+    };
+    rows.sort((a, b) => {
+      const va = cmpVal(a, sortState.key);
+      const vb = cmpVal(b, sortState.key);
+      const delta = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
+      return (delta || a.ip.localeCompare(b.ip)) * sortState.dir;
+    });
+    $('device-count').textContent = `${rows.length} / ${devices.length} 条`;
+    // 清单默认折叠：折叠时仅更新计数，不生成几百行不可见 DOM。
+    lastTableData = data;
+    if (body.hidden) return;
+    const tbody = $('device-tbody');
+    const keys = ['ip', 'mac', 'hostname', 'status', 'latency', 'method', 'uptime', 'availability', 'sessions', 'last_seen'];
     if (!rows.length) {
-      $('device-tbody').innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:30px">没有匹配的设备</td></tr>';
+      tableRows.clear();
+      tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:30px">没有匹配的设备</td></tr>';
       return;
     }
-    $('device-tbody').innerHTML = rows.map((d) => `
-      <tr data-ip="${esc(d.ip)}">
-        <td class="mono">${esc(d.ip)}</td>
-        <td class="mono">${esc(d.mac || '--')} ${accessBadgeHtml(d.mac)}</td>
-        <td>${esc(d.hostname || '--')}</td>
-        <td><span class="status ${d.online ? 'on' : 'off'}">${d.online ? '在线' : '离线'}</span></td>
-        <td class="mono">${esc(fmtLatency(d.latency_ms))}</td>
-        <td>${esc(({ icmp: 'ICMP', tcp: 'TCP' })[d.method] || '--')}</td>
-        <td>${esc(fmtDuration(d.total_online_ms))}</td>
-        <td>${(d.availability * 100).toFixed(1)}%</td>
-        <td>${d.sessions}</td>
-        <td class="mono">${esc(fmtTime(d.last_seen))}</td>
-      </tr>`).join('');
+    const keep = new Set();
+    rows.forEach((d, index) => {
+      keep.add(d.ip);
+      let entry = tableRows.get(d.ip);
+      if (!entry) {
+        const tr = document.createElement('tr');
+        tr.dataset.ip = d.ip;
+        const cells = keys.map(() => {
+          const td = document.createElement('td');
+          tr.appendChild(td);
+          return td;
+        });
+        entry = { tr, cells };
+        tableRows.set(d.ip, entry);
+      }
+      keys.forEach((key, i) => setCell(entry.cells[i], key, tableCellHtml(d, key)));
+      if (tbody.children[index] !== entry.tr) {
+        tbody.insertBefore(entry.tr, tbody.children[index] || null);
+      }
+    });
+    for (const [ip, entry] of tableRows) {
+      if (!keep.has(ip)) {
+        entry.tr.remove();
+        tableRows.delete(ip);
+      }
+    }
   }
 
   function gridTooltipHtml(slot, domain) {
@@ -323,7 +482,7 @@
       })()}
       <div class="row"><span>延迟 / 方式</span><b>${esc(fmtLatency(slot.latency_ms))} / ${method}</b></div>
       <div class="row"><span>累计在线</span><b>${esc(fmtDuration(slot.total_online_ms))}</b></div>
-      <div class="row"><span>可用率 / 上线</span><b>${(slot.availability * 100).toFixed(1)}% / ${slot.sessions}</b></div>
+      <div class="row"><span>可用率 / 上线</span><b>${esc(pct(slot.availability))} / ${esc(num(slot.sessions))}</b></div>
       <div class="row"><span>最近探测</span><b>${slot.last_seen ? esc(fmtFullTime(slot.last_seen)) : '--'}</b></div>
       ${device?.open_ports?.length ? `<div class="row"><span>开放端口</span><b>${esc(device.open_ports.join(', '))}</b></div>` : ''}
       ${device?.service_info ? `<div class="row"><span>服务探查</span><b>${esc(device.service_info)}</b></div>` : ''}
@@ -341,76 +500,130 @@
   function renderGrid(data) {
     const container = $('ip-grid');
     if (!container || !data) return;
+    const tip = $('grid-tooltip');
+    const tipIp = tip.hidden ? null : tip.dataset.ip;
+    const tipDomain = tip.hidden ? null : tip.dataset.domain;
     const filter = $('grid-filter').value;
     const showLabels = $('grid-labels').checked;
     const configuredCols = Number($('grid-cols').value);
     const domains = currentDomain === 'all'
       ? (data.domains || [])
       : (data.domains || []).filter((domain) => domain.name === currentDomain);
-    container.innerHTML = '';
     let total = 0;
     let online = 0;
     let discovered = 0;
-
-    for (const domain of domains) {
-      const slots = domain.slots || [];
-      total += slots.length;
-      online += slots.filter((slot) => slot.online).length;
-      discovered += slots.filter((slot) => slot.discovered).length;
-
-      const group = document.createElement('div');
-      group.className = 'ip-group';
-      if (domains.length > 1) {
-        const title = document.createElement('div');
-        title.className = 'ip-group-title';
-        title.textContent = `${domain.name} · ${slots.length} 个槽位${domain.slots_truncated ? '（已截断）' : ''}`;
-        group.appendChild(title);
-      }
-      const cells = document.createElement('div');
-      cells.className = 'ip-cells';
-      const cols = configuredCols > 0
-        ? configuredCols
-        : Math.max(8, Math.min(48, Math.ceil(Math.sqrt(slots.length))));
-      cells.style.setProperty('--cols', cols);
-
-      for (const slot of slots) {
-        const cell = document.createElement('div');
-        const state = !slot.discovered ? 'undiscovered' : slot.online ? 'online' : 'offline';
-        const method = slot.online && ['icmp', 'tcp', 'arp'].includes(slot.method)
-          ? slot.method : 'none';
-        // 三个维度各自一条竖条，互不覆盖：状态 / 探测方式 / 近期活动。
-        const activity = slot.recent_offline ? 'recent-offline'
-          : slot.recent_mac_change ? 'recent-mac' : 'none';
-        cell.className = `slot ${state} ${activity}`;
-        const bars = document.createElement('div');
-        bars.className = 'slot-bars';
-        for (const cls of [`bar-state ${state}`, `bar-method ${method}`, `bar-activity ${activity}`]) {
-          const bar = document.createElement('span');
-          bar.className = `bar ${cls}`;
-          bars.appendChild(bar);
-        }
-        cell.appendChild(bars);
-        const highlighted = filter === 'all'
-          || (filter === 'online' && slot.online)
-          || (filter === 'offline' && slot.discovered && !slot.online)
-          || (filter === 'discovered' && slot.discovered);
-        if (!highlighted) cell.classList.add('filtered-out');
-        if (showLabels && slot.discovered) {
-          const label = document.createElement('span');
-          label.className = 'slot-label';
-          label.textContent = slot.ip.split('.').pop();
-          cell.appendChild(label);
-        }
-        cell._slot = slot;
-        cell._domain = domain;
-        cells.appendChild(cell);
-      }
-      group.appendChild(cells);
-      container.appendChild(group);
-    }
+    const activeKeys = new Set();
 
     if (!domains.length) {
-      container.innerHTML = '<div class="grid-empty">尚未配置扫描网段，不会自动展开本机网卡的所有 IP。请点击右上角「参数设置」填写 CIDR（如 192.168.1.0/24），保存后即开始扫描并显示实时状态网格。</div>';
+      gridGroups.clear();
+      gridCells.clear();
+      container.replaceChildren(Object.assign(document.createElement('div'), {
+        className: 'grid-empty',
+        textContent: '尚未配置扫描网段，不会自动展开本机网卡的所有 IP。请点击右上角「参数设置」填写 CIDR（如 192.168.1.0/24），保存后即开始扫描并显示实时状态网格。',
+      }));
+    } else {
+      const frag = document.createDocumentFragment();
+      const activeGroups = new Set();
+      domains.forEach((domain) => {
+        activeGroups.add(domain.name);
+        const slots = domain.slots || [];
+        total += slots.length;
+        online += slots.filter((slot) => slot.online).length;
+        discovered += slots.filter((slot) => slot.discovered).length;
+
+        let groupEntry = gridGroups.get(domain.name);
+        if (!groupEntry) {
+          const group = document.createElement('div');
+          group.className = 'ip-group';
+          const title = document.createElement('div');
+          title.className = 'ip-group-title';
+          const cells = document.createElement('div');
+          cells.className = 'ip-cells';
+          group.appendChild(title);
+          group.appendChild(cells);
+          groupEntry = { group, title, cells };
+          gridGroups.set(domain.name, groupEntry);
+        }
+        const { group, title, cells } = groupEntry;
+        title.hidden = domains.length <= 1;
+        title.textContent = `${domain.name} · ${slots.length} 个槽位${domain.slots_truncated ? '（已截断）' : ''}`;
+        const cols = configuredCols > 0
+          ? configuredCols
+          : Math.max(8, Math.min(48, Math.ceil(Math.sqrt(slots.length))));
+        cells.style.setProperty('--cols', cols);
+        // 移动已有 group 节点（不重建 DOM），保持格子身份与悬浮状态。
+        frag.appendChild(group);
+
+        slots.forEach((slot, i) => {
+          const key = `${domain.name}\0${slot.ip}`;
+          activeKeys.add(key);
+          const state = !slot.discovered ? 'undiscovered' : slot.online ? 'online' : 'offline';
+          const method = slot.online && ['icmp', 'tcp', 'arp'].includes(slot.method)
+            ? slot.method : 'none';
+          // 三个维度各自一条竖条，互不覆盖：状态 / 探测方式 / 近期活动。
+          const activity = slot.recent_offline ? 'recent-offline'
+            : slot.recent_mac_change ? 'recent-mac' : 'none';
+          const highlighted = filter === 'all'
+            || (filter === 'online' && slot.online)
+            || (filter === 'offline' && slot.discovered && !slot.online)
+            || (filter === 'discovered' && slot.discovered);
+          const showLabel = showLabels && slot.discovered;
+          const sig = `${state}|${method}|${activity}|${highlighted}|${showLabel}`;
+          let entry = gridCells.get(key);
+          if (!entry) {
+            const cell = document.createElement('div');
+            const bars = document.createElement('div');
+            bars.className = 'slot-bars';
+            const barEls = [0, 1, 2].map(() => {
+              const bar = document.createElement('span');
+              bar.className = 'bar';
+              bars.appendChild(bar);
+              return bar;
+            });
+            cell.appendChild(bars);
+            entry = { cell, barEls, label: null, sig: '' };
+            gridCells.set(key, entry);
+          }
+          const { cell, barEls } = entry;
+          if (entry.sig !== sig) {
+            entry.sig = sig;
+            cell.className = `slot ${state} ${activity}${highlighted ? '' : ' filtered-out'}`;
+            barEls[0].className = `bar bar-state ${state}`;
+            barEls[1].className = `bar bar-method ${method}`;
+            barEls[2].className = `bar bar-activity ${activity}`;
+            if (showLabel) {
+              if (!entry.label) {
+                entry.label = document.createElement('span');
+                entry.label.className = 'slot-label';
+                cell.appendChild(entry.label);
+              }
+              entry.label.textContent = slot.ip.split('.').pop();
+            } else if (entry.label) {
+              entry.label.remove();
+              entry.label = null;
+            }
+          }
+          cell._slot = slot;
+          cell._domain = domain;
+          if (cells.children[i] !== cell) {
+            cells.insertBefore(cell, cells.children[i] || null);
+          }
+        });
+        while (cells.children.length > slots.length) cells.lastChild.remove();
+      });
+      container.replaceChildren(frag);
+      for (const [name, entry] of gridGroups) {
+        if (!activeGroups.has(name)) {
+          entry.group.remove();
+          gridGroups.delete(name);
+        }
+      }
+    }
+    for (const [key, entry] of gridCells) {
+      if (!activeKeys.has(key)) {
+        entry.cell.remove();
+        gridCells.delete(key);
+      }
     }
     $('grid-meta').innerHTML = `
       <span>总槽位 <b>${total}</b></span>
@@ -419,7 +632,16 @@
       <span>离线 <b style="color:var(--red)">${discovered - online}</b></span>
       <span>当前域 <b>${esc(currentDomain === 'all' ? '全部域' : currentDomain)}</b></span>
       <span>刷新时间 <b>${data.generated_at ? esc(fmtTime(data.generated_at)) : '--'}</b></span>`;
-    $('grid-tooltip').hidden = true;
+    // 悬浮提示不再因推送强制消失：若原格子仍存在则原地刷新内容。
+    if (tipIp && tipDomain) {
+      const entry = gridCells.get(`${tipDomain}\0${tipIp}`);
+      if (entry) {
+        tip.innerHTML = gridTooltipHtml(entry.cell._slot, entry.cell._domain);
+        tip.hidden = false;
+      } else {
+        tip.hidden = true;
+      }
+    }
   }
 
   function render(data) {
@@ -435,10 +657,22 @@
     renderEvents(snapshot);
     renderTable(snapshot);
     renderGrid(snapshot);
-    if (selectedIp) {
+    if (selectedIp && !$('detail-overlay').hidden) {
       const device = data.devices.find((d) => d.ip === selectedIp);
-      if (device && !$('detail-overlay').hidden) renderDetail(device, data.recent_events);
+      // 优先使用详情弹窗已加载的完整 500 条历史，不被快照的 200 条 recent_events 降级覆盖。
+      if (device) renderDetail(device, detailHistory.get(selectedIp) || data.recent_events);
     }
+  }
+
+  // 同一帧内的多路推送（WS + 轮询 + 配置补拉）合并为一次渲染。
+  function scheduleRender(data) {
+    latestRenderData = data;
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      render(latestRenderData);
+    });
   }
 
   async function fetchSnapshot() {
@@ -449,7 +683,7 @@
       const data = await response.json();
       // 丢弃乱序到达的旧响应，避免覆盖更新的数据
       if (seq !== snapshotSeq) return;
-      render(data);
+      scheduleRender(data);
     } catch (err) {
       console.error('获取快照失败:', err);
     }
@@ -460,13 +694,15 @@
     const ws = new WebSocket(`${scheme}//${location.host}/ws`);
     socket = ws;
     ws.onopen = () => {
+      if (socket !== ws) return;
       $('live-chip').classList.remove('offline');
       $('live-text').textContent = '实时连接';
     };
     ws.onmessage = (event) => {
+      if (socket !== ws) return; // 忽略已被新连接取代的旧连接推送
       try {
         const message = JSON.parse(event.data);
-        if (message.type === 'snapshot') render(message.data);
+        if (message.type === 'snapshot') scheduleRender(message.data);
       } catch (err) {
         console.error('解析推送消息失败:', err);
       }
@@ -524,7 +760,9 @@
       ? `本机网卡网段（仅供参考，不会自动启用）：${detected.join('、')}`
       : '未检测到本机网卡网段，请手动填写 CIDR。';
     $('config-msg').textContent = '';
+    $('grid-tooltip').hidden = true;
     $('config-overlay').hidden = false;
+    $('config-form').elements.subnets.focus();
   }
 
   async function saveConfig(event) {
@@ -570,7 +808,7 @@
       await fetchSnapshot();
       // 后端已立即触发扫描；短时间内补拉几次，确保 WebSocket 断开时 UI 也能及时刷新。
       for (const delay of [600, 1600, 3200]) {
-        setTimeout(() => {
+        trackTimer(() => {
           if (!authRequired) {
             fetchSnapshot();
             fetchAccess();
@@ -593,7 +831,7 @@
         console.error(`触发扫描失败: HTTP ${response.status}`);
       }
     } catch (err) { console.error(err); }
-    setTimeout(() => { button.disabled = false; button.textContent = '立即扫描'; }, 1200);
+    trackTimer(() => { button.disabled = false; button.textContent = '立即扫描'; }, 1200);
   }
 
   function fetchOccupancy() {
@@ -605,6 +843,7 @@
       bucket: $('occ-bucket').value,
     });
     if (currentDomain !== 'all') params.set('subnet', currentDomain);
+    $('occ-summary').classList.add('loading');
     fetch(`/api/occupancy?${params}`, { cache: 'no-store' })
       .then((response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -615,7 +854,8 @@
         occupancy = data;
         renderOccupancy();
       })
-      .catch((err) => console.error('获取占用图失败:', err));
+      .catch((err) => console.error('获取占用图失败:', err))
+      .finally(() => { if (seq === occupancySeq) $('occ-summary').classList.remove('loading'); });
   }
 
   function filteredOccupancyRows() {
@@ -629,22 +869,23 @@
     });
   }
 
-  function renderOccupancy() {
+  function renderOccupancy(filterOnly = false) {
     if (!occupancy) return;
     const rows = filteredOccupancyRows();
-    const s = occupancy.summary;
-    const last = occupancy.bucket_online.length - 1;
-    $('occ-summary').innerHTML = `
-      <div><span>IP 总数</span><b>${s.ip_count}</b></div>
-      <div><span>当前在线</span><b style="color:var(--green)">${s.online_now}</b></div>
-      <div><span>当前离线</span><b style="color:var(--red)">${s.offline_now}</b></div>
-      <div><span>完全在线 IP</span><b>${s.full_online_count}</b></div>
-      <div><span>长期在线 IP</span><b>${s.long_online_count}</b></div>
-      <div><span>上线 / 下线次数</span><b>${s.total_up} / ${s.total_down}</b></div>
-      <div><span>末桶在线 / 离线</span><b>${last >= 0 ? occupancy.bucket_online[last] : 0} / ${last >= 0 ? occupancy.bucket_offline[last] : 0}</b></div>`;
-    $('occ-domain-label').textContent = `域：${occupancy.subnet}`;
-
-    charts.occupancy.resize();
+    const s = occupancy.summary || {};
+    if (!filterOnly) {
+      const last = (occupancy.bucket_online || []).length - 1;
+      $('occ-summary').innerHTML = `
+        <div><span>IP 总数</span><b>${esc(num(s.ip_count))}</b></div>
+        <div><span>当前在线</span><b style="color:var(--green)">${esc(num(s.online_now))}</b></div>
+        <div><span>当前离线</span><b style="color:var(--red)">${esc(num(s.offline_now))}</b></div>
+        <div><span>完全在线 IP</span><b>${esc(num(s.full_online_count))}</b></div>
+        <div><span>长期在线 IP</span><b>${esc(num(s.long_online_count))}</b></div>
+        <div><span>上线 / 下线次数</span><b>${esc(num(s.total_up))} / ${esc(num(s.total_down))}</b></div>
+        <div><span>末桶在线 / 离线</span><b>${last >= 0 ? esc(num(occupancy.bucket_online[last])) : 0} / ${last >= 0 ? esc(num(occupancy.bucket_offline[last])) : 0}</b></div>`;
+      $('occ-domain-label').textContent = `域：${occupancy.subnet}`;
+    }
+    // 芯片筛选仅替换 series.data，不重建整张散点图骨架。
     const points = rows.map((row) => {
       const band = row.current_online ? 1 : 0;
       return {
@@ -654,7 +895,8 @@
         itemStyle: { color: quadrantOf(row).color },
       };
     });
-    charts.occupancy.setOption({
+    const base = {
+      animation: false,
       grid: { left: 78, right: 28, top: 22, bottom: 52 },
       title: rows.length ? {} : {
         text: '没有匹配的 IP', left: 'center', top: 'middle',
@@ -669,7 +911,7 @@
           const rate = occupancyRate(row);
           const recent = (snapshot?.recent_events || [])
             .filter((event) => event.ip === row.ip)
-            .sort((a, b) => b.ts - a.ts)
+            .sort((a, b) => num(b.ts) - num(a.ts))
             .slice(0, 3)
             .map((event) => `${fmtTime(event.ts)} ${event.kind === 'online' ? '上线' : '离线'}`)
             .join(' · ');
@@ -677,7 +919,7 @@
             <b class="mono">${esc(row.ip)}</b> <span style="color:${quad.color}">${quad.label}</span><br/>
             主机名：${esc(row.hostname || '--')}<br/>
             MAC：${esc(row.mac || '--')}<br/>
-            在线率：<b>${rate.toFixed(1)}%</b>（${row.online_buckets}/${row.known_buckets} 已知桶 / 共 ${occupancy.buckets.length} 桶）<br/>
+            在线率：<b>${rate.toFixed(1)}%</b>（${esc(num(row.online_buckets))}/${esc(num(row.known_buckets))} 已知桶 / 共 ${esc((occupancy.buckets || []).length)} 桶）<br/>
             当前状态：${row.current_online ? '在线' : '离线'}<br/>
             累计在线：${esc(fmtDuration(row.total_online_ms))}<br/>
             最近状态：${esc(recent || '暂无')}`;
@@ -697,31 +939,26 @@
       },
       series: [{
         type: 'scatter', data: points,
-        symbolSize: (val, params) => 10 + Math.min(9, Math.round((params.data?.row?.known_buckets || 0) / 6)),
+        symbolSize: (val, params) => 10 + Math.min(9, Math.round(num(params.data?.row?.known_buckets) / 6)),
         itemStyle: { borderColor: 'rgba(11,16,32,.9)', borderWidth: 1, opacity: .92 },
         emphasis: { itemStyle: { borderColor: '#fff', borderWidth: 2, opacity: 1 }, scale: 1.35 },
-        markArea: {
-          silent: true,
-          data: [
-            [{ xAxis: 80, yAxis: 0.5, itemStyle: { color: 'rgba(47,224,166,.05)' } }, { xAxis: 100, yAxis: 1.5 }],
-            [{ xAxis: 0, yAxis: 0.5, itemStyle: { color: 'rgba(167,139,250,.05)' } }, { xAxis: 80, yAxis: 1.5 }],
-            [{ xAxis: 80, yAxis: -0.5, itemStyle: { color: 'rgba(255,190,92,.05)' } }, { xAxis: 100, yAxis: 0.5 }],
-            [{ xAxis: 0, yAxis: -0.5, itemStyle: { color: 'rgba(140,154,180,.05)' } }, { xAxis: 80, yAxis: 0.5 }],
-          ],
-        },
-        markLine: {
-          silent: true, symbol: 'none',
-          lineStyle: { color: 'rgba(140,154,180,.55)', type: 'dashed', width: 1 },
-          label: { show: false },
-          data: [{ xAxis: 80 }, { yAxis: 0.5 }],
-        },
+        markArea: occMarkArea,
+        markLine: occMarkLine,
       }],
-    }, true);
+    };
+    if (filterOnly && charts.occupancy.getOption().series?.length) {
+      charts.occupancy.setOption({ series: [base.series[0]] }, chartUpdate);
+    } else {
+      charts.occupancy.resize();
+      charts.occupancy.setOption(base, chartUpdate);
+    }
   }
 
   function fetchAccess() {
     const seq = ++accessSeq;
     const params = new URLSearchParams({ minutes: $('access-range').value });
+    if (currentDomain !== 'all') params.set('subnet', currentDomain);
+    $('access-list').classList.add('loading');
     fetch(`/api/access?${params}`, { cache: 'no-store' })
       .then((response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -736,27 +973,34 @@
           renderGrid(snapshot);
           if (selectedIp && !$('detail-overlay').hidden) {
             const device = rawSnapshot?.devices.find((d) => d.ip === selectedIp);
-            if (device) renderDetail(device, snapshot.recent_events);
+            if (device) renderDetail(device, detailHistory.get(selectedIp) || snapshot.recent_events);
           }
         }
       })
-      .catch((err) => console.error('获取接入分类失败:', err));
+      .catch((err) => console.error('获取接入分类失败:', err))
+      .finally(() => { if (seq === accessSeq) $('access-list').classList.remove('loading'); });
   }
 
   function renderAccess() {
     if (!access) return;
     const th = access.thresholds || {};
-    const unknown = Math.max(0, (access.by_mac ? Object.keys(access.by_mac).length : 0) - access.lan_count - access.wifi_count);
-    $('access-summary').innerHTML = `
-      <div><span>统计窗口</span><b>${esc(access.window_label || '最近 24 小时')}</b></div>
-      <div><span>LAN 接入</span><b style="color:var(--green)">${access.lan_count ?? 0}</b></div>
-      <div><span>疑似 WiFi 接入</span><b style="color:var(--amber)">${access.wifi_count ?? 0}</b></div>
-      <div><span>样本不足</span><b>${unknown}</b></div>`;
+    const unknown = Math.max(0, (access.by_mac ? Object.keys(access.by_mac).length : 0) - num(access.lan_count) - num(access.wifi_count));
     const items = Object.values(access.by_mac || {}).sort((a, b) => {
       const order = { wifi: 0, lan: 1, unknown: 2 };
-      return (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || b.online_events - a.online_events || a.mac.localeCompare(b.mac);
+      return (order[a.kind] ?? 3) - (order[b.kind] ?? 3)
+        || num(b.online_events) - num(a.online_events)
+        || String(a.mac).localeCompare(String(b.mac));
     });
+    const sig = JSON.stringify([access.window_label, access.lan_count, access.wifi_count, items.map((i) => [i.mac, i.kind, i.online_events, i.reason])]);
+    if (sig === lastAccessSignature) return;
+    lastAccessSignature = sig;
+    $('access-summary').innerHTML = `
+      <div><span>统计窗口</span><b>${esc(access.window_label || '最近 24 小时')}</b></div>
+      <div><span>LAN 接入</span><b style="color:var(--green)">${esc(num(access.lan_count))}</b></div>
+      <div><span>疑似 WiFi 接入</span><b style="color:var(--amber)">${esc(num(access.wifi_count))}</b></div>
+      <div><span>样本不足</span><b>${esc(unknown)}</b></div>`;
     const box = $('access-list');
+    const scroll = box.scrollTop;
     if (!items.length) {
       box.innerHTML = '<div class="empty">所选窗口内暂无带 MAC 的使用区间记录</div>';
     } else {
@@ -768,19 +1012,20 @@
           </div>
           <div class="access-item-meta">
             <span>IP <b>${esc((info.ips || []).join(', ') || '--')}</b></span>
-            <span>在线率 <b>${(info.online_rate * 100).toFixed(1)}%</b></span>
-            <span>上线 <b>${info.online_events}</b> 次</span>
-            <span>短会话 <b>${info.short_sessions}</b> 次</span>
+            <span>在线率 <b>${esc(pct(info.online_rate))}</b></span>
+            <span>上线 <b>${esc(num(info.online_events))}</b> 次</span>
+            <span>短会话 <b>${esc(num(info.short_sessions))}</b> 次</span>
           </div>
           <div class="access-item-reason">${esc(info.reason)}</div>
         </div>`).join('');
     }
-    const shortMin = Math.round((th.short_session_secs || 600) / 60);
+    box.scrollTop = scroll;
+    const shortMin = Math.round(num(th.short_session_secs, 600) / 60);
     $('access-foot').innerHTML =
       `<b>判定口径（${esc(access.window_label || '最近 24 小时')}滚动窗口，按同一 MAC 合并在线区间）：</b>` +
-      `LAN = 在线率 ≥ <code>${Math.round((th.lan_online_rate_min ?? 0.9) * 100)}%</code>；` +
-      `疑似 WiFi = 未达 LAN 阈值且上线 ≥ <code>${th.wifi_min_online_events ?? 3}</code> 次` +
-      ` 或单次短于 <code>${shortMin}</code> 分钟的会话 ≥ <code>${th.wifi_min_short_sessions ?? 3}</code> 次；` +
+      `LAN = 在线率 ≥ <code>${Math.round(num(th.lan_online_rate_min, 0.9) * 100)}%</code>；` +
+      `疑似 WiFi = 未达 LAN 阈值且上线 ≥ <code>${esc(num(th.wifi_min_online_events, 3))}</code> 次` +
+      ` 或单次短于 <code>${esc(shortMin)}</code> 分钟的会话 ≥ <code>${esc(num(th.wifi_min_short_sessions, 3))}</code> 次；` +
       `其余为样本不足。可在「参数设置」调整窗口（30 分钟 / 1 小时 / 24 小时 / 7 天）与阈值。`;
   }
 
@@ -803,7 +1048,7 @@
   }
 
   function renderDetail(device, allEvents) {
-    const history = [...allEvents].sort((a, b) => b.ts - a.ts);
+    const history = [...(allEvents || [])].sort((a, b) => num(b.ts) - num(a.ts));
     const now = Date.now();
     $('detail-title').textContent = device.ip;
     $('detail-sub').textContent = [
@@ -814,8 +1059,8 @@
     $('detail-stats').innerHTML = `
       <div><span>当前状态</span><b class="${device.online ? 'green' : 'cyan'}" style="color:${device.online ? 'var(--green)' : 'var(--red)'}">${device.online ? '在线' : '离线'}</b></div>
       <div><span>累计在线</span><b>${esc(fmtDuration(device.total_online_ms))}</b></div>
-      <div><span>可用率</span><b>${(device.availability * 100).toFixed(1)}%</b></div>
-      <div><span>上线次数 / 平均延迟</span><b>${device.sessions} / ${esc(fmtLatency(device.latency_ms))}</b></div>`;
+      <div><span>可用率</span><b>${esc(pct(device.availability))}</b></div>
+      <div><span>上线次数 / 平均延迟</span><b>${esc(num(device.sessions))} / ${esc(fmtLatency(device.latency_ms))}</b></div>`;
     const accessInfo = accessInfoForMac(device.mac);
     const extra = [
       device.method ? `探测方式：<b>${esc(({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[device.method] || device.method)}</b>` : null,
@@ -833,15 +1078,24 @@
     } else if (extraEl) {
       extraEl.remove();
     }
-    $('detail-history').innerHTML = history.length ? history.map((event) => `
-      <div class="detail-row">
-        <span class="t">${esc(fmtFullTime(event.ts))}</span>
-        <span class="event-badge ${event.kind === 'online' ? 'on' : 'off'}">${event.kind === 'online' ? '上线' : '离线'}</span>
-        <span class="mono">${event.kind === 'online' ? esc(fmtLatency(event.latency_ms)) : ''}</span>
-      </div>`).join('') : '<div class="empty">暂无历史记录</div>';
+    const historyBox = $('detail-history');
+    const historySig = history.map((event) => `${event.ts}|${event.kind}`).join(';');
+    if (historyBox.dataset.sig !== historySig) {
+      const scroll = historyBox.scrollTop;
+      historyBox.dataset.sig = historySig;
+      historyBox.innerHTML = history.length ? history.map((event) => `
+        <div class="detail-row">
+          <span class="t">${esc(fmtFullTime(event.ts))}</span>
+          <span class="event-badge ${event.kind === 'online' ? 'on' : 'off'}">${event.kind === 'online' ? '上线' : '离线'}</span>
+          <span class="mono">${event.kind === 'online' ? esc(fmtLatency(event.latency_ms)) : ''}</span>
+        </div>`).join('') : '<div class="empty">暂无历史记录</div>';
+      historyBox.scrollTop = scroll;
+    }
 
     const segments = segmentsFor(device, history, now);
+    ensureDeviceChart();
     charts.device.setOption({
+      animation: false,
       grid: { left: 24, right: 18, top: 16, bottom: 28 },
       tooltip: { ...tooltipStyle, formatter: (p) => `${fmtDateTime(p.value[0])} → ${fmtDateTime(p.value[1])}<br/>持续 ${fmtDuration(p.value[1] - p.value[0])}` },
       xAxis: { type: 'time', ...axisStyle, axisLabel: { ...axisLabel(), formatter: (v) => fmtDateTime(v) } },
@@ -858,7 +1112,7 @@
           };
         },
       }],
-    }, true);
+    }, chartUpdate);
   }
 
   function renderUsage(rows) {
@@ -884,9 +1138,10 @@
 
   async function openDetail(device) {
     selectedIp = device.ip;
+    $('grid-tooltip').hidden = true;
     $('detail-overlay').hidden = false;
-    charts.device.resize();
-    renderDetail(device, snapshot?.recent_events || []);
+    ensureDeviceChart();
+    renderDetail(device, detailHistory.get(device.ip) || snapshot?.recent_events || []);
     $('detail-usage').innerHTML = '<div class="empty">加载中…</div>';
     try {
       const [historyResponse, usageResponse] = await Promise.all([
@@ -897,9 +1152,11 @@
       const usage = await usageResponse.json();
       // 期间用户已切换到其它设备时，丢弃本次慢响应，避免详情被改回旧设备
       if (selectedIp !== device.ip) return;
-      if (historyResponse.ok && snapshot) {
-        const fresh = { ...device };
-        renderDetail(fresh, history.events);
+      if (historyResponse.ok) {
+        const events = history.events || [];
+        detailHistory.set(device.ip, events);
+        const fresh = rawSnapshot?.devices.find((d) => d.ip === device.ip) || device;
+        renderDetail(fresh, events);
       }
       if (usageResponse.ok) renderUsage(usage.usage || []);
     } catch (err) {
@@ -921,6 +1178,8 @@
       const cell = event.target.closest('.slot');
       if (!cell?._slot) return;
       const tip = $('grid-tooltip');
+      tip.dataset.ip = cell._slot.ip;
+      tip.dataset.domain = cell._domain.name;
       tip.innerHTML = gridTooltipHtml(cell._slot, cell._domain);
       tip.hidden = false;
       positionGridTooltip(event);
@@ -940,17 +1199,33 @@
       body.hidden = expanded;
       button.textContent = expanded ? '展开清单' : '收起清单';
       button.setAttribute('aria-expanded', String(!expanded));
+      if (!expanded && lastTableData) renderTable(lastTableData);
+    });
+    // 表头点击排序（B5）
+    document.querySelectorAll('.table-wrap th[data-sort]').forEach((th) => {
+      th.addEventListener('click', () => {
+        const key = th.dataset.sort;
+        sortState = { key, dir: sortState.key === key ? -sortState.dir : 1 };
+        document.querySelectorAll('.table-wrap th[data-sort]').forEach((item) => {
+          item.removeAttribute('aria-sort');
+        });
+        th.setAttribute('aria-sort', sortState.dir > 0 ? 'ascending' : 'descending');
+        if (lastTableData) renderTable(lastTableData);
+      });
     });
     $('domain-select').addEventListener('change', (event) => {
       currentDomain = event.target.value;
+      lastDomainKey = null;
+      lastAccessSignature = '';
       if (rawSnapshot) render(rawSnapshot);
       fetchOccupancy();
+      fetchAccess();
     });
     document.querySelectorAll('.occ-chip').forEach((chip) => {
       chip.addEventListener('click', () => {
         document.querySelectorAll('.occ-chip').forEach((item) => item.classList.remove('active'));
         chip.classList.add('active');
-        renderOccupancy();
+        renderOccupancy(true);
       });
     });
     $('occ-bucket').addEventListener('change', fetchOccupancy);
@@ -972,29 +1247,34 @@
       if (device) openDetail(device);
     });
     document.querySelectorAll('[data-close]').forEach((button) => {
-      button.addEventListener('click', () => {
-        $(button.dataset.close).hidden = true;
-        if (button.dataset.close === 'detail-overlay') selectedIp = null;
-      });
+      button.addEventListener('click', () => closeOverlay(button.dataset.close));
     });
     document.querySelectorAll('.overlay').forEach((overlay) => {
       overlay.addEventListener('click', (event) => {
-        if (event.target === overlay && overlay.id !== 'auth-overlay') {
-          overlay.hidden = true;
-          if (overlay.id === 'detail-overlay') selectedIp = null;
-        }
+        if (event.target === overlay && overlay.id !== 'auth-overlay') closeOverlay(overlay.id);
       });
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !authRequired) {
-        document.querySelectorAll('.overlay').forEach((overlay) => { overlay.hidden = true; });
-        selectedIp = null;
-      }
+      if (event.key !== 'Escape' || authRequired) return;
+      // 只关闭最上层可见弹窗，不误伤正在编辑的配置抽屉或登录覆盖层。
+      const topmost = ['detail-overlay', 'config-overlay'].find((id) => !$(id).hidden);
+      if (topmost) closeOverlay(topmost);
     });
+  }
+
+  function closeOverlay(id) {
+    const overlay = $(id);
+    if (!overlay || overlay.hidden) return;
+    overlay.hidden = true;
+    $('grid-tooltip').hidden = true;
+    if (id === 'detail-overlay') selectedIp = null;
+    const trigger = id === 'config-overlay' ? $('btn-config') : null;
+    if (trigger) trigger.focus();
   }
 
   function showAuth(status) {
     authRequired = true;
+    clearTrackedTimers();
     clearTimeout(reconnectTimer);
     clearInterval(pollTimer);
     clearInterval(occTimer);
@@ -1018,6 +1298,7 @@
 
   function startApp(username) {
     authRequired = false;
+    clearTrackedTimers();
     $('auth-overlay').hidden = true;
     $('auth-user').hidden = false;
     $('auth-user').textContent = username || '管理员';

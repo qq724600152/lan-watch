@@ -5,6 +5,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -231,6 +232,8 @@ pub struct AccessDto {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    /// 单调写入时钟：防止 NTP 校时回拨使事件按 (ts, id) 排序与状态机实际顺序不一致。
+    last_ts: Arc<AtomicI64>,
 }
 
 type DeviceRow = (
@@ -326,15 +329,64 @@ impl Store {
         if !cols.iter().any(|name| name == "service_info") {
             conn.execute("ALTER TABLE devices ADD COLUMN service_info TEXT", [])?;
         }
+        let max_ts: i64 = conn
+            .query_row(
+                "SELECT MAX(ts) FROM (SELECT MAX(ts) AS ts FROM events \
+                 UNION ALL SELECT MAX(last_seen) FROM devices \
+                 UNION ALL SELECT MAX(last_seen) FROM ip_usage)",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )?
+            .unwrap_or(0);
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            last_ts: Arc::new(AtomicI64::new(max_ts)),
         };
-        store.close_stale_sessions(now_ms())?;
+        // 重启结算使用库内最后活动时刻而非当前墙上时钟：停机期不计入任何在线账，
+        // 也避免系统时钟回拨 / 空库把单调时钟推到未来。
+        if max_ts > 0 {
+            store.close_stale_sessions(max_ts)?;
+        }
         Ok(store)
+    }
+
+    /// 事件/会话时间戳单调递增；系统时钟回拨时沿用上次已落库时间，保证状态机顺序。
+    fn monotonic_ts(&self, ts: i64) -> i64 {
+        self.last_ts.fetch_max(ts, Ordering::SeqCst).max(ts)
+    }
+
+    /// 记录看门狗 / 即时复核中的成功探测：清零连续失败计数，避免偶发扫描丢包
+    /// 被误累计为「连续失败」而提前判离线；同时刷新最近探测时间与在线使用段。
+    pub fn record_probe_success(&self, ips: &[String], ts: i64) -> anyhow::Result<()> {
+        if ips.is_empty() {
+            return Ok(());
+        }
+        let ts = self.monotonic_ts(ts);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let tx = conn.unchecked_transaction()?;
+        for ip in ips {
+            let updated = tx.execute(
+                "UPDATE devices SET miss_streak = 0, last_seen = ?2, \
+                 probes = probes + 1, hits = hits + 1 WHERE ip = ?1 AND is_online = 1",
+                params![ip, ts],
+            )?;
+            if updated > 0 {
+                tx.execute(
+                    "UPDATE ip_usage SET last_seen = ?2 WHERE ip = ?1 AND end_ts IS NULL",
+                    params![ip, ts],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 进程重启或正常退出时把遗留的在线会话在当前时刻关闭，避免把停机时间算进在线时长。
     pub fn close_stale_sessions(&self, ts: i64) -> anyhow::Result<()> {
+        let ts = self.monotonic_ts(ts);
         let conn = self
             .conn
             .lock()
@@ -369,14 +421,15 @@ impl Store {
                 )
                 .optional()?;
             if last_kind.as_deref() != Some("offline") {
+                // 停机期既不计入在线时长，也不计入使用区间与趋势图：离线事件落在最后探测时刻。
                 tx.execute(
                     "INSERT INTO events (ip, ts, kind, latency_ms) VALUES (?1, ?2, 'offline', NULL)",
-                    params![ip, ts],
+                    params![ip, end],
                 )?;
             }
             tx.execute(
                 "UPDATE ip_usage SET end_ts = ?2 WHERE ip = ?1 AND end_ts IS NULL",
-                params![ip, ts],
+                params![ip, end],
             )?;
         }
         tx.commit()?;
@@ -402,6 +455,7 @@ impl Store {
         if ips.is_empty() {
             return Ok(Vec::new());
         }
+        let ts = self.monotonic_ts(ts);
         let conn = self
             .conn
             .lock()
@@ -409,16 +463,20 @@ impl Store {
         let tx = conn.unchecked_transaction()?;
         let mut events = Vec::new();
         for ip in ips {
-            let since: Option<i64> = tx
+            let row: Option<(Option<i64>, i64)> = tx
                 .query_row(
-                    "SELECT online_since FROM devices WHERE ip = ?1 AND is_online = 1",
+                    "SELECT online_since, last_seen FROM devices WHERE ip = ?1 AND is_online = 1",
                     params![ip],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .optional()?
-                .flatten();
-            let Some(since) = since else { continue };
-            let elapsed = (ts - since).max(0);
+                .optional()?;
+            let Some((since, last_seen)) = row else {
+                continue;
+            };
+            let since = since.unwrap_or(last_seen);
+            // 与 close_stale_sessions / 正常离线保持同一口径：结算到最后一次成功探测时刻。
+            let end = last_seen.max(since).min(ts);
+            let elapsed = (end - since).max(0);
             tx.execute(
                 "UPDATE devices SET is_online = 0, online_since = NULL, miss_streak = 0, \
                  total_online_ms = total_online_ms + ?2 WHERE ip = ?1",
@@ -426,18 +484,18 @@ impl Store {
             )?;
             tx.execute(
                 "INSERT INTO events (ip, ts, kind, latency_ms) VALUES (?1, ?2, 'offline', NULL)",
-                params![ip, ts],
+                params![ip, end],
             )?;
             events.push(EventDto {
                 id: tx.last_insert_rowid(),
                 ip: ip.clone(),
-                ts,
+                ts: end,
                 kind: "offline".into(),
                 latency_ms: None,
             });
             tx.execute(
                 "UPDATE ip_usage SET end_ts = ?2 WHERE ip = ?1 AND end_ts IS NULL",
-                params![ip, ts],
+                params![ip, end],
             )?;
         }
         tx.commit()?;
@@ -454,6 +512,7 @@ impl Store {
         ts: i64,
         fast_confirmed: &HashSet<String>,
     ) -> anyhow::Result<Vec<EventDto>> {
+        let ts = self.monotonic_ts(ts);
         let conn = self
             .conn
             .lock()
@@ -569,13 +628,14 @@ impl Store {
                 let current_streak = old_streak.saturating_add(1 + extra_miss);
                 if was_online {
                     tx.execute(
-                        "UPDATE devices SET miss_streak = ?3, probes = probes + 1, latency_ms = ?2 WHERE id = ?1",
-                        params![id, latency, current_streak],
+                        "UPDATE devices SET miss_streak = ?3, probes = probes + 1, \
+                         latency_ms = ?2, last_seen = ?4 WHERE id = ?1",
+                        params![id, latency, current_streak, ts],
                     )?;
                 } else {
                     tx.execute(
-                        "UPDATE devices SET miss_streak = ?2, probes = probes + 1 WHERE id = ?1",
-                        params![id, current_streak],
+                        "UPDATE devices SET miss_streak = ?2, probes = probes + 1, last_seen = ?3 WHERE id = ?1",
+                        params![id, current_streak, ts],
                     )?;
                 }
                 if was_online && current_streak >= offline_threshold {
@@ -792,24 +852,34 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// 只读取时间窗口内的事件。数据爆炸时，固定取最早 N 条会让近期数据完全丢失，
-    /// 因此按 ts 下界过滤，并限制单窗口读取上限防止内存失控。
-    pub fn raw_events_since(&self, since: i64, limit: usize) -> anyhow::Result<Vec<RawEvent>> {
+    /// 按「最新 N 条」读取窗口事件并返回升序，避免数据爆炸时截断丢掉最新状态。
+    /// 若发生截断，调用方应以首条事件的 ts 作为新的窗口起点重算基线。
+    pub fn raw_events_window(
+        &self,
+        from: i64,
+        to: i64,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<RawEvent>, bool)> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
-        let mut stmt = conn
-            .prepare("SELECT ts, ip, kind FROM events WHERE ts >= ?1 ORDER BY ts, id LIMIT ?2")?;
-        let rows = stmt.query_map(params![since, limit as i64], |row| {
-            Ok(RawEvent {
-                ts: row.get(0)?,
-                ip: row.get(1)?,
-                kind: row.get(2)?,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        let mut stmt = conn.prepare(
+            "SELECT ts, ip, kind FROM events WHERE ts >= ?1 AND ts <= ?2 \
+             ORDER BY ts DESC, id DESC LIMIT ?3",
+        )?;
+        let mut events = stmt
+            .query_map(params![from, to, limit as i64], |row| {
+                Ok(RawEvent {
+                    ts: row.get(0)?,
+                    ip: row.get(1)?,
+                    kind: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let truncated = events.len() >= limit;
+        events.reverse();
+        Ok((events, truncated))
     }
 
     /// 一次读取窗口基线与窗口内事件，供全局趋势与多个域共享，避免 N+1 次全历史扫描。
@@ -819,14 +889,16 @@ impl Store {
         to: i64,
         ips: &HashSet<String>,
     ) -> anyhow::Result<EventWindow> {
-        let baseline = self.baseline_states(from, ips)?;
-        let events = self
-            .raw_events_since(from, MAX_WINDOW_EVENTS)?
-            .into_iter()
-            .filter(|event| event.ts <= to)
-            .collect();
+        let (events, truncated) = self.raw_events_window(from, to, MAX_WINDOW_EVENTS)?;
+        // 截断时只保留最新事件，并把窗口起点/基线对齐到首条保留事件，避免用过时基线错算当前在线数。
+        let effective_from = if truncated {
+            events.first().map(|event| event.ts).unwrap_or(from)
+        } else {
+            from
+        };
+        let baseline = self.baseline_states(effective_from, ips)?;
         Ok(EventWindow {
-            from,
+            from: effective_from,
             to,
             baseline,
             events,
@@ -894,12 +966,13 @@ impl Store {
         }
     }
 
-    /// 仅读取一次趋势窗口，供多域复用。
-    pub fn trend_window(&self, hours: u32) -> anyhow::Result<EventWindow> {
-        let to = now_ms();
+    /// 仅读取一次趋势窗口，供多域复用；窗口不会越过数据保留期，避免部分历史被清理后基线失真。
+    pub fn trend_window(&self, hours: u32, retention_days: u32) -> anyhow::Result<EventWindow> {
+        let to = self.monotonic_ts(now_ms());
         let from = to - (hours as i64) * 3_600_000;
+        let floor = to - (retention_days.max(1) as i64) * 86_400_000;
         let ips = self.device_ips()?;
-        self.event_window(from, to, &ips)
+        self.event_window(from.max(floor), to, &ips)
     }
 
     /// 坐席占用矩阵：按 IP × 时间桶还原在线/离线/未采集状态。
@@ -908,10 +981,14 @@ impl Store {
         cidr: Option<&str>,
         span_secs: u32,
         bucket_secs: u32,
+        retention_days: u32,
     ) -> anyhow::Result<OccupancyDto> {
-        let to = now_ms();
+        let to = self.monotonic_ts(now_ms());
         let bucket_ms = (bucket_secs.clamp(300, 21_600) as i64) * 1000;
-        let span = (span_secs.clamp(300, 604_800) as i64) * 1000;
+        let span = (span_secs.clamp(300, 604_800) as i64)
+            * 1000
+                .min((retention_days.max(1) as i64) * 86_400_000)
+                .max(bucket_ms);
         let buckets = ((span + bucket_ms - 1) / bucket_ms).clamp(1, 720) as usize;
         let from = to - buckets as i64 * bucket_ms;
         let subnet = cidr.unwrap_or("全部网段").to_string();
@@ -930,8 +1007,25 @@ impl Store {
             .collect();
         let allowed: HashSet<String> = devices.iter().map(|d| d.ip.clone()).collect();
 
+        let (events, truncated) = self.raw_events_window(from, to, MAX_WINDOW_EVENTS)?;
+        // 截断时丢弃较早的时间桶并前移窗口，使 retained 基线与显示桶严格对齐。
+        let (from, buckets, events) = if truncated {
+            let first = events.first().map(|e| e.ts).unwrap_or(from);
+            let kept = ((to - first + bucket_ms - 1) / bucket_ms).clamp(1, 720) as usize;
+            let new_from = to - kept as i64 * bucket_ms;
+            (
+                new_from,
+                kept,
+                events
+                    .into_iter()
+                    .filter(|event| event.ts >= new_from)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            (from, buckets, events)
+        };
         let mut grouped: HashMap<String, Vec<(i64, String)>> = HashMap::new();
-        for event in self.raw_events_since(from, MAX_WINDOW_EVENTS)? {
+        for event in events {
             if allowed.contains(&event.ip) {
                 grouped
                     .entry(event.ip)
@@ -1033,46 +1127,79 @@ impl Store {
     /// 自清理：删除超过保留期的事件、MAC 使用段、长期失联设备，并回收 WAL。
     /// 全部删除在单事务内完成，返回各类清理数量供 UI 展示。
     pub fn prune(&self, retention_days: u32) -> anyhow::Result<PruneStats> {
-        let at = now_ms();
-        let cutoff = at - (retention_days as i64) * 86_400_000;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
-        let tx = conn.unchecked_transaction()?;
-        let events = tx.execute("DELETE FROM events WHERE ts < ?1", params![cutoff])?;
-        let usage = tx.execute(
-            "DELETE FROM ip_usage WHERE end_ts IS NOT NULL AND end_ts < ?1",
-            params![cutoff],
-        )? + tx.execute(
-            "DELETE FROM ip_usage WHERE end_ts IS NULL AND last_seen < ?1",
-            params![cutoff],
-        )?;
-        // 设备本身只在长期失联且保留期内没有事件时才清理，避免丢失还在活跃的历史。
-        let devices = tx.execute(
-            "DELETE FROM devices WHERE last_seen < ?1 AND NOT EXISTS \
-             (SELECT 1 FROM events e WHERE e.ip = devices.ip AND e.ts >= ?1)",
-            params![cutoff],
-        )?;
-        tx.commit()?;
-        let stats = PruneStats {
-            events,
-            devices,
-            usage,
-            cutoff,
-            at,
+        let at = self.monotonic_ts(now_ms());
+        let cutoff = at - (retention_days.max(1) as i64) * 86_400_000;
+        let (stats, vacuum_due) = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+            let tx = conn.unchecked_transaction()?;
+            // 长期在线设备可能连续数月没有状态翻转，其唯一的 online 事件会被保留期删除；
+            // 在 cutoff 处补一个在线锚点事件，保证趋势/坐席图基线仍能还原该设备在线。
+            tx.execute(
+                "INSERT INTO events (ip, ts, kind, latency_ms) \
+                 SELECT d.ip, ?1, 'online', NULL FROM devices d \
+                 WHERE d.is_online = 1 \
+                   AND (SELECT e.kind FROM events e WHERE e.ip = d.ip \
+                        ORDER BY e.ts DESC, e.id DESC LIMIT 1) = 'online' \
+                   AND (SELECT MAX(e.ts) FROM events e WHERE e.ip = d.ip) < ?1",
+                params![cutoff],
+            )?;
+            let events = tx.execute("DELETE FROM events WHERE ts < ?1", params![cutoff])?;
+            let usage = tx.execute(
+                "DELETE FROM ip_usage WHERE end_ts IS NOT NULL AND end_ts < ?1",
+                params![cutoff],
+            )? + tx.execute(
+                "DELETE FROM ip_usage WHERE end_ts IS NULL AND last_seen < ?1",
+                params![cutoff],
+            )?;
+            // 设备本身只在长期失联且保留期内没有事件时才清理，避免丢失还在活跃的历史。
+            let mut del_devices = tx.prepare(
+                "DELETE FROM devices WHERE last_seen < ?1 AND NOT EXISTS \
+                 (SELECT 1 FROM events e WHERE e.ip = devices.ip AND e.ts >= ?1) \
+                 RETURNING ip",
+            )?;
+            let deleted_ips: Vec<String> = del_devices
+                .query_map(params![cutoff], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            drop(del_devices);
+            // 同步清理已删设备残留的使用区间，避免接入类型统计出现「幽灵设备」。
+            let mut del_usage = tx.prepare("DELETE FROM ip_usage WHERE ip = ?1")?;
+            let mut orphan_usage = 0;
+            for ip in &deleted_ips {
+                orphan_usage += del_usage.execute(params![ip])?;
+            }
+            drop(del_usage);
+            let stats = PruneStats {
+                events,
+                devices: deleted_ips.len(),
+                usage: usage + orphan_usage,
+                cutoff,
+                at,
+            };
+            let vacuum_due = stats.events + stats.devices + stats.usage >= 1000;
+            tx.commit()?;
+            (stats, vacuum_due)
         };
-        // SQLite 默认只把删除后的空闲页留给后续写入，文件不会变小；
-        // 删除量较大时做一次 VACUUM 真正把空间还给系统。
-        if stats.events + stats.devices + stats.usage >= 1000
-            && let Err(err) = conn.execute_batch("VACUUM")
-        {
-            tracing::warn!("数据库空间回收（VACUUM）失败: {err}");
+        // 释放 Mutex 后再做重型空间回收，且仅在锁空闲时 opportunistic 执行：
+        // VACUUM 会重写整库，不能让所有读写无限期排队等待它。
+        if vacuum_due {
+            match self.conn.try_lock() {
+                Ok(conn) => {
+                    if let Err(err) = conn.execute_batch("VACUUM") {
+                        tracing::warn!("数据库空间回收（VACUUM）失败: {err}");
+                    }
+                }
+                Err(_) => tracing::debug!("数据库忙，跳过本轮 VACUUM"),
+            }
         }
-        // WAL 截断，避免长时间运行后 -wal 文件无限增长。
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-            row.get::<_, i64>(0)
-        });
+        if let Ok(conn) = self.conn.try_lock() {
+            // WAL 截断，避免长时间运行后 -wal 文件无限增长。
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, i64>(0)
+            });
+        }
         Ok(stats)
     }
 
@@ -1145,6 +1272,7 @@ impl Store {
         &self,
         now: i64,
         thresholds: &AccessThresholds,
+        cidr: Option<&str>,
     ) -> anyhow::Result<AccessDto> {
         let window_ms = thresholds.window_minutes as i64 * 60_000;
         let from = now - window_ms;
@@ -1174,13 +1302,20 @@ impl Store {
         let mut grouped: HashMap<String, Agg> = HashMap::new();
         for row in rows {
             let (ip, mac, start_ts, end_ts) = row?;
+            if let Some(cidr) = cidr
+                && !ip
+                    .parse::<IpAddr>()
+                    .is_ok_and(|addr| ip_in_cidr(addr, cidr))
+            {
+                continue;
+            }
             let Some(mac) = mac.filter(|m| !m.trim().is_empty()) else {
                 continue;
             };
             let mac = mac.to_uppercase();
             let start = start_ts.max(from);
             let end = end_ts.unwrap_or(now).min(now);
-            if end < start {
+            if end <= start {
                 continue;
             }
             let entry = grouped.entry(mac).or_default();
@@ -1196,7 +1331,8 @@ impl Store {
             let mut merged: Vec<(i64, i64)> = Vec::new();
             for (start, end) in intervals {
                 match merged.last_mut() {
-                    Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                    // 仅合并真正重叠的区间；首尾相接（start == last.1）代表一次独立上下线。
+                    Some(last) if start < last.1 => last.1 = last.1.max(end),
                     _ => merged.push((start, end)),
                 }
             }
@@ -1433,7 +1569,7 @@ mod tests {
             )
             .unwrap();
         }
-        let d = store.access_classification(now, &th24).unwrap();
+        let d = store.access_classification(now, &th24, None).unwrap();
         assert_eq!(d.by_mac["AA:AA:AA:AA:AA:01"].kind, "lan");
         assert_eq!(d.by_mac["AA:AA:AA:AA:AA:01"].online_events, 1);
         assert_eq!(d.by_mac["AA:AA:AA:AA:AA:01"].online_ms, 23 * 3_600_000);
@@ -1448,7 +1584,7 @@ mod tests {
         assert_eq!(d.lan_count, 1);
         assert_eq!(d.wifi_count, 1);
 
-        let d30 = store.access_classification(now, &th30).unwrap();
+        let d30 = store.access_classification(now, &th30, None).unwrap();
         assert_eq!(d30.window_label, "最近 30 分钟");
         assert!(
             d30.by_mac["AA:AA:AA:AA:AA:01"]
@@ -1496,12 +1632,14 @@ mod tests {
                 &HashSet::new(),
             )
             .unwrap();
+        // 结算与停机均截止到最后一次成功探测时刻（1_000），不把结算/停机间隔算成在线。
         let events = store.settle_ips(&["127.0.0.9".to_string()], 5_000).unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(store.list_devices().unwrap()[0].total_online_ms, 4_000);
+        assert_eq!(events[0].ts, 1_000);
+        assert_eq!(store.list_devices().unwrap()[0].total_online_ms, 0);
         assert_eq!(
             store.device_usage("127.0.0.9", 10).unwrap()[0].end_ts,
-            Some(5_000)
+            Some(1_000)
         );
 
         store
@@ -1513,10 +1651,18 @@ mod tests {
                 &HashSet::new(),
             )
             .unwrap();
+        // 看门狗成功探测刷新 last_seen 并清零 miss_streak，停机结算应截止到该时刻。
+        store
+            .record_probe_success(&["127.0.0.9".to_string()], 7_000)
+            .unwrap();
         store.close_stale_sessions(9_000).unwrap();
         assert!(!store.list_devices().unwrap()[0].online);
-        // 停机时间不计入在线时长：仅结算到最后一次成功探测时刻
-        assert_eq!(store.list_devices().unwrap()[0].total_online_ms, 4_000);
+        assert_eq!(store.list_devices().unwrap()[0].total_online_ms, 1_000);
+        let usage = store.device_usage("127.0.0.9", 10).unwrap();
+        assert_eq!(usage[0].end_ts, Some(7_000));
+        let events = store.device_events("127.0.0.9", 10).unwrap();
+        assert_eq!(events[0].kind, "offline");
+        assert_eq!(events[0].ts, 7_000);
         cleanup(&path);
     }
 
@@ -1759,12 +1905,213 @@ mod tests {
             )
             .unwrap();
         }
-        let events = store.raw_events_since(from, 100).unwrap();
+        let (events, _) = store.raw_events_window(from, i64::MAX, 100).unwrap();
         assert_eq!(events.len(), 2, "窗口读取必须忽略窗口外历史");
         let baseline = store
             .baseline_states(from, &HashSet::from(["10.0.0.9".to_string()]))
             .unwrap();
         assert_eq!(baseline.get("10.0.0.9"), Some(&true));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn heartbeat_resets_miss_streak_preventing_false_offline() {
+        let (store, path) = temp_store("heartbeat");
+        let ip = "127.0.0.9".to_string();
+        store
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                2,
+                1_000,
+                &HashSet::new(),
+            )
+            .unwrap();
+        // 第 1 次扫描丢包（streak=1），但看门狗 / 即时复核探测成功。
+        store
+            .apply_sweep(
+                &[probe(false, 0.0)],
+                &HashMap::new(),
+                2,
+                2_000,
+                &HashSet::new(),
+            )
+            .unwrap();
+        store
+            .record_probe_success(std::slice::from_ref(&ip), 3_000)
+            .unwrap();
+        // 第 2 次扫描丢包时 streak 应从 0 重新计数，不达到阈值 2。
+        store
+            .apply_sweep(
+                &[probe(false, 0.0)],
+                &HashMap::new(),
+                2,
+                4_000,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let device = &store.list_devices().unwrap()[0];
+        assert!(device.online, "成功探测已清零失败计数，不应误判离线");
+        assert_eq!(store.device_events(&ip, 10).unwrap().len(), 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn prune_preserves_online_anchor_and_cleans_orphan_usage() {
+        let (store, path) = temp_store("prune-anchor");
+        let now = now_ms();
+        let ancient = now - 100 * 86_400_000;
+        {
+            let conn = store.conn.lock().unwrap();
+            // 连续在线 100 天、last_seen 仍新鲜的设备：唯一 online 事件已超出保留期。
+            conn.execute(
+                "INSERT INTO devices (ip, ip_num, first_seen, last_seen, is_online, online_since) \
+                 VALUES ('10.0.0.1', 1, ?1, ?2, 1, ?1)",
+                params![ancient, now - 1_000],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.1', ?1, 'online')",
+                params![ancient],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) \
+                 VALUES ('10.0.0.1', 'AA:AA:AA:AA:AA:01', ?1, NULL, ?2)",
+                params![ancient, now - 1_000],
+            )
+            .unwrap();
+            // 已被删除设备残留的区间行。
+            conn.execute(
+                "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) \
+                 VALUES ('10.0.0.9', 'BB:BB:BB:BB:BB:09', ?1, ?2, ?2)",
+                params![ancient, ancient + 1_000],
+            )
+            .unwrap();
+        }
+        let stats = store.prune(1).unwrap();
+        assert_eq!(stats.devices, 0);
+        assert_eq!(
+            store
+                .baseline_states(now, &HashSet::from(["10.0.0.1".to_string()]))
+                .unwrap()
+                .get("10.0.0.1"),
+            Some(&true),
+            "长期在线设备必须在保留期边界保留在线锚点"
+        );
+        assert_eq!(store.counts().unwrap().usage, 1, "孤儿子区间应被清理");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn event_window_truncation_keeps_newest_events() {
+        let (store, path) = temp_store("truncate");
+        {
+            let conn = store.conn.lock().unwrap();
+            for i in 0..10 {
+                conn.execute(
+                    "INSERT INTO events (ip, ts, kind) VALUES ('10.0.0.9', ?1, 'online')",
+                    params![1_000 + i * 100],
+                )
+                .unwrap();
+            }
+        }
+        let (events, truncated) = store.raw_events_window(0, 10_000, 5).unwrap();
+        assert!(truncated);
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].ts, 1_500, "截断时必须保留最新 5 条");
+        assert_eq!(events[4].ts, 1_900);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn offline_probes_keep_device_through_prune() {
+        let (store, path) = temp_store("offline-last-seen");
+        let now = now_ms();
+        let ancient = now - 100 * 86_400_000;
+        store
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                1,
+                ancient,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let offline_ts = now - 1_000;
+        store
+            .apply_sweep(
+                &[probe(false, 0.0)],
+                &HashMap::new(),
+                1,
+                offline_ts,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let device = &store.list_devices().unwrap()[0];
+        assert_eq!(device.last_seen, offline_ts, "离线探测也要刷新最近探测时间");
+        assert_eq!(device.total_online_ms, offline_ts - ancient);
+        let stats = store.prune(1).unwrap();
+        assert_eq!(
+            stats.devices, 0,
+            "仍在扫描范围内的长期离线设备不能被删后重建"
+        );
+        assert_eq!(store.counts().unwrap().devices, 1);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn access_classification_counts_adjacent_sessions_and_ignores_zero_length() {
+        let (store, path) = temp_store("adjacent");
+        let now = 1_000_000_i64;
+        {
+            let conn = store.conn.lock().unwrap();
+            for (start, end) in [(10_000, 11_000), (11_000, 12_000), (20_000, 20_000)] {
+                conn.execute(
+                    "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) \
+                     VALUES ('10.0.0.9', 'AA:AA:AA:AA:AA:09', ?1, ?2, ?2)",
+                    params![start, end],
+                )
+                .unwrap();
+            }
+        }
+        let th = AccessThresholds {
+            window_minutes: 30,
+            lan_online_rate_min: 0.9,
+            wifi_min_online_events: 3,
+            short_session_secs: 600,
+            wifi_min_short_sessions: 3,
+        };
+        let d = store.access_classification(now, &th, None).unwrap();
+        let info = &d.by_mac["AA:AA:AA:AA:AA:09"];
+        assert_eq!(info.online_events, 2, "首尾相接的两段应算两次上线");
+        assert_eq!(info.online_ms, 2_000);
+        assert_eq!(info.short_sessions, 2, "零长区间不应计入短会话");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn clock_rollback_keeps_event_order_monotonic() {
+        let (store, path) = temp_store("rollback");
+        store
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                1,
+                5_000,
+                &HashSet::new(),
+            )
+            .unwrap();
+        let mut confirmed = HashSet::new();
+        confirmed.insert("127.0.0.9".to_string());
+        let events = store
+            .apply_sweep(&[probe(false, 0.0)], &HashMap::new(), 1, 3_000, &confirmed)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].ts, 5_000, "时钟回拨时事件时间不得倒退");
+        let all = store.device_events("127.0.0.9", 10).unwrap();
+        assert_eq!(all[0].ts, 5_000);
+        assert_eq!(all[1].ts, 5_000);
         cleanup(&path);
     }
 }

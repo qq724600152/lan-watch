@@ -95,6 +95,10 @@ body {
 .table-wrap[hidden] { display: none; }
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th { text-align: left; color: var(--muted); font-weight: 500; padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th[data-sort] { cursor: pointer; user-select: none; }
+th[data-sort]:hover { color: var(--text); }
+th[aria-sort] { color: var(--cyan); }
+.loading { opacity: .55; transition: opacity .15s; }
 td { padding: 10px 12px; border-bottom: 1px solid rgba(38,49,74,.55); white-space: nowrap; }
 tbody tr { cursor: pointer; transition: background .12s; }
 tbody tr:hover { background: rgba(64,201,255,.06); }

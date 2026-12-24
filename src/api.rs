@@ -52,6 +52,8 @@ pub struct OccupancyQuery {
 pub struct AccessQuery {
     /// 接入类型判定窗口（分钟），支持 30 / 60 / 1440 / 10080，省略时用配置窗口。
     pub minutes: Option<u32>,
+    /// 可选 CIDR 域过滤，与其他看板面板保持同一口径。
+    pub subnet: Option<String>,
 }
 
 type ApiResult<T> = Result<T, ApiError>;
@@ -440,14 +442,17 @@ async fn occupancy(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let cfg = state.monitor.config.read().await;
     let span_secs = match query.minutes {
         Some(minutes) => minutes.clamp(5, 10_080) * 60,
         None => query.hours.unwrap_or(24).clamp(1, 720) * 3600,
     };
-    let data = state
-        .monitor
-        .store
-        .occupancy(subnet, span_secs, query.bucket.unwrap_or(1800))?;
+    let data = state.monitor.store.occupancy(
+        subnet,
+        span_secs,
+        query.bucket.unwrap_or(1800),
+        cfg.history_retention_days,
+    )?;
     Ok(Json(data))
 }
 
@@ -458,12 +463,25 @@ async fn access_classification(
     let cfg = state.monitor.config.read().await.clone();
     let mut thresholds = crate::store::AccessThresholds::from_config(&cfg);
     if let Some(minutes) = query.minutes {
-        thresholds.window_minutes = minutes.clamp(30, 10_080);
+        thresholds.window_minutes = minutes
+            .clamp(30, 10_080)
+            .min(cfg.history_retention_days * 1440);
     }
-    let data = state
-        .monitor
-        .store
-        .access_classification(crate::store::now_ms(), &thresholds)?;
+    let subnet = query
+        .subnet
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(cidr) = subnet
+        && cidr.parse::<ipnet::IpNet>().is_err()
+    {
+        return Err(bad_request(format!("非法网段: {cidr}")));
+    }
+    let data =
+        state
+            .monitor
+            .store
+            .access_classification(crate::store::now_ms(), &thresholds, subnet)?;
     Ok(Json(data))
 }
 

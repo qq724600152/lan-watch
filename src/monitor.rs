@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc};
 
@@ -103,6 +103,8 @@ pub struct Monitor {
     scan: Arc<RwLock<ScanInfo>>,
     cycles: Arc<AtomicU64>,
     maintenance: Arc<RwLock<MaintenanceDto>>,
+    /// 快照推送的最小间隔（毫秒），避免扫描/看门狗高频重建全量快照。
+    last_snapshot_at: AtomicI64,
 }
 
 impl Monitor {
@@ -131,6 +133,7 @@ impl Monitor {
                 detected_subnets: detect_subnets(),
             })),
             cycles: Arc::new(AtomicU64::new(0)),
+            last_snapshot_at: AtomicI64::new(0),
             maintenance: Arc::new(RwLock::new(MaintenanceDto {
                 retention_days: crate::config::Config::default().history_retention_days,
                 last_prune: None,
@@ -142,12 +145,21 @@ impl Monitor {
     /// 立即执行一次自清理并刷新维护统计；供监控循环与 Web 配置热更新共用。
     pub async fn prune_now(&self) -> anyhow::Result<PruneStats> {
         let retention = self.config.read().await.history_retention_days;
-        let stats = self.store.prune(retention)?;
+        let store = self.store.clone();
+        // 删除/VACUUM 可能耗时数秒，放到阻塞线程池，避免占住 HTTP / WebSocket 异步工作线程。
+        let (stats, counts) = tokio::task::spawn_blocking(move || {
+            let stats = store.prune(retention)?;
+            let counts = store.counts().unwrap_or_default();
+            Ok::<_, anyhow::Error>((stats, counts))
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("清理任务异常: {err}"))??;
         // 定期清理过期登录会话；只操作 auth.db，不影响任何监控历史。
-        if let Err(err) = self.auth.cleanup_sessions(stats.at) {
+        let auth = self.auth.clone();
+        let at = stats.at;
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || auth.cleanup_sessions(at)).await {
             tracing::warn!("登录会话定期清理失败: {err}");
         }
-        let counts = self.store.counts().unwrap_or_default();
         let mut maintenance = self.maintenance.write().await;
         maintenance.retention_days = retention;
         maintenance.last_prune = Some(stats.clone());
@@ -510,7 +522,7 @@ impl Monitor {
 
         // 在线设备本轮失联：短超时连续复核两次，避免单轮丢包误报，
         // 但真实关机会在当轮即计入足够失败次数并判离线。
-        let confirmed = if cfg.fast_offline_confirm {
+        let (confirmed, recovered) = if cfg.fast_offline_confirm {
             let candidates: Vec<IpAddr> = chunk
                 .iter()
                 .filter(|r| !r.online && online_ips.contains(&r.ip.to_string()))
@@ -518,8 +530,15 @@ impl Monitor {
                 .collect();
             self.confirm_failures(prober, settings, candidates).await
         } else {
-            HashSet::new()
+            (HashSet::new(), Vec::new())
         };
+        // 即时复核成功的设备必须清零 miss_streak，否则两次偶发丢包会被当成「连续失败」。
+        if !recovered.is_empty() {
+            let ips: Vec<String> = recovered.into_iter().map(|ip| ip.to_string()).collect();
+            if let Err(err) = self.store.record_probe_success(&ips, *ts) {
+                tracing::warn!("记录复核成功探测失败: {err}");
+            }
+        }
 
         let events = self
             .store
@@ -542,32 +561,55 @@ impl Monitor {
         }
         events_out.extend(events);
 
-        if last_push.elapsed() >= Duration::from_millis(400) {
+        if last_push.elapsed() >= Duration::from_millis(1000) {
             *last_push = Instant::now();
             self.broadcast_snapshot().await;
         }
         Ok(())
     }
 
-    /// 对可疑失联 IP 连续做两次短超时复核；两次都失败才确认为真正失联。
+    /// 并发对可疑失联 IP 做两次短超时复核；返回（确认失联, 复核成功）。
+    /// 并发度与完整扫描一致，避免大网段全网失联时串行复核阻塞监控主循环。
     async fn confirm_failures(
         &self,
         prober: &Arc<Prober>,
         settings: &ProbeSettings,
         candidates: Vec<IpAddr>,
-    ) -> HashSet<String> {
-        let mut confirmed = HashSet::new();
-        for ip in candidates {
-            let first = prober.probe_fast(ip, settings).await;
-            if !first.online {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                let second = prober.probe_fast(ip, settings).await;
-                if !second.online {
-                    confirmed.insert(ip.to_string());
+    ) -> (HashSet<String>, Vec<IpAddr>) {
+        if candidates.is_empty() {
+            return (HashSet::new(), Vec::new());
+        }
+        let limit = settings.concurrency.clamp(1, 256);
+        let semaphore = Arc::new(Semaphore::new(limit));
+        let outcomes = futures::stream::iter(candidates)
+            .map(|ip| {
+                let sem = semaphore.clone();
+                async move {
+                    let _permit = sem.acquire().await.ok()?;
+                    let first = prober.probe_fast(ip, settings).await;
+                    if first.online {
+                        return Some((ip, true));
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    let second = prober.probe_fast(ip, settings).await;
+                    Some((ip, second.online))
                 }
+            })
+            .buffer_unordered(limit)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten();
+        let mut confirmed = HashSet::new();
+        let mut recovered = Vec::new();
+        for (ip, online) in outcomes {
+            if online {
+                recovered.push(ip);
+            } else {
+                confirmed.insert(ip.to_string());
             }
         }
-        confirmed
+        (confirmed, recovered)
     }
 
     /// 在线设备看门狗：按秒级巡检当前在线 IP，与完整扫描间隔解耦。
@@ -587,7 +629,7 @@ impl Monitor {
         }
         let limit = settings.concurrency.clamp(1, 256);
         let semaphore = Arc::new(Semaphore::new(limit));
-        let failed: Vec<IpAddr> = futures::stream::iter(candidates)
+        let failed: Vec<IpAddr> = futures::stream::iter(candidates.clone())
             .map(|ip| {
                 let sem = semaphore.clone();
                 async move {
@@ -602,10 +644,17 @@ impl Monitor {
             .into_iter()
             .flatten()
             .collect();
-        if failed.is_empty() {
-            return;
+        // 首轮或复核中探测成功的设备都要清零 miss_streak，避免累计失败误判离线。
+        let (confirmed, mut recovered) = self
+            .confirm_failures(prober, settings, failed.clone())
+            .await;
+        recovered.extend(candidates.iter().copied().filter(|ip| !failed.contains(ip)));
+        if !recovered.is_empty() {
+            let ips: Vec<String> = recovered.into_iter().map(|ip| ip.to_string()).collect();
+            if let Err(err) = self.store.record_probe_success(&ips, now_ms()) {
+                tracing::warn!("记录看门狗成功探测失败: {err}");
+            }
         }
-        let confirmed = self.confirm_failures(prober, settings, failed).await;
         if confirmed.is_empty() {
             return;
         }
@@ -626,13 +675,19 @@ impl Monitor {
             .apply_sweep(&results, arp, cfg.offline_threshold, now_ms(), &confirmed)
         {
             Ok(events) => {
-                for ip in &confirmed {
+                // 仅在真正生成 offline 事件时移出在线集合；阈值未到时仍需继续巡检。
+                let offline_ips: HashSet<String> = events
+                    .iter()
+                    .filter(|event| event.kind == "offline")
+                    .map(|event| event.ip.clone())
+                    .collect();
+                for ip in &offline_ips {
                     online_ips.remove(ip);
                 }
                 if !events.is_empty() {
                     tracing::info!("看门狗判定 {} 台设备离线", events.len());
                     let _ = self.tx.send(WsMessage::Events { data: events });
-                    if last_push.elapsed() >= Duration::from_millis(300) {
+                    if last_push.elapsed() >= Duration::from_millis(1000) {
                         *last_push = Instant::now();
                         self.broadcast_snapshot().await;
                     }
@@ -643,6 +698,17 @@ impl Monitor {
     }
 
     async fn broadcast_snapshot(&self) {
+        // 最小间隔限流：扫描/看门狗高频触发时不会连续重建全量快照拖垮扫描节奏。
+        let now = now_ms();
+        let prev = self.last_snapshot_at.load(Ordering::SeqCst);
+        if now - prev < 800
+            || self
+                .last_snapshot_at
+                .compare_exchange(prev, now, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            return;
+        }
         match self.snapshot().await {
             Ok(snapshot) => {
                 let _ = self.tx.send(WsMessage::Snapshot {
@@ -728,10 +794,8 @@ impl Monitor {
         let cfg = self.config.read().await.clone();
         let scan = self.scan.read().await.clone();
         let generated_at = now_ms();
-        let mut maintenance = self.maintenance.read().await.clone();
-        if let Ok(counts) = self.store.counts() {
-            maintenance.counts = counts;
-        }
+        // counts() 为 3 次全表 COUNT(*)，仅在 prune_now 定期刷新，避免每次快照全表扫描。
+        let maintenance = self.maintenance.read().await.clone();
 
         // 未配置网段时：不自动展开网卡 IP，也不展示任何设备数据或网格槽位。
         if cfg.subnets.is_empty() {
@@ -758,7 +822,7 @@ impl Monitor {
                 domains: Vec::new(),
                 access: self
                     .store
-                    .access_classification(generated_at, &AccessThresholds::from_config(&cfg))
+                    .access_classification(generated_at, &AccessThresholds::from_config(&cfg), None)
                     .unwrap_or_else(|_| AccessDto {
                         from: generated_at,
                         to: generated_at,
@@ -775,7 +839,9 @@ impl Monitor {
 
         let devices = self.store.list_devices()?;
         let stats = stats_from_devices(&devices);
-        let trend_window = self.store.trend_window(cfg.trend_hours)?;
+        let trend_window = self
+            .store
+            .trend_window(cfg.trend_hours, cfg.history_retention_days)?;
         let trend = Store::trend_counts(&trend_window, 72, None);
         let recent_events = self.store.events(200, generated_at - 86_400_000)?;
         let activity = self.store.recent_activity(generated_at)?;
@@ -882,7 +948,7 @@ impl Monitor {
             domains,
             access: self
                 .store
-                .access_classification(generated_at, &AccessThresholds::from_config(&cfg))
+                .access_classification(generated_at, &AccessThresholds::from_config(&cfg), None)
                 .unwrap_or_else(|_| AccessDto {
                     from: generated_at,
                     to: generated_at,

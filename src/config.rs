@@ -287,15 +287,22 @@ impl Config {
         self.concurrency = self.concurrency.clamp(1, 4096);
         self.offline_threshold = self.offline_threshold.clamp(1, 60);
         self.history_retention_days = self.history_retention_days.clamp(1, 3650);
+        // 图表与分类窗口不得大于数据保留期，否则基线会因历史被清理而失真。
+        self.trend_hours = self
+            .trend_hours
+            .clamp(1, 720)
+            .min(self.history_retention_days * 24);
+        self.access_window_minutes = self
+            .access_window_minutes
+            .clamp(30, 10_080)
+            .min(self.history_retention_days * 1440);
         self.arp_refresh_every = self.arp_refresh_every.clamp(1, 3600);
         self.arp_probe_timeout_ms = self.arp_probe_timeout_ms.clamp(80, 3000);
         self.offline_check_secs = self.offline_check_secs.clamp(1, 60);
-        self.access_window_minutes = self.access_window_minutes.clamp(30, 10_080);
         self.lan_online_rate_min = self.lan_online_rate_min.clamp(0.5, 1.0);
         self.wifi_min_online_events = self.wifi_min_online_events.clamp(1, 1000);
         self.short_session_secs = self.short_session_secs.clamp(30, 3600);
         self.wifi_min_short_sessions = self.wifi_min_short_sessions.clamp(1, 1000);
-        self.trend_hours = self.trend_hours.clamp(1, 720);
         self.ports.retain(|p| *p != 0);
         self.ports.sort_unstable();
         self.ports.dedup();
