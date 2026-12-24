@@ -34,8 +34,14 @@ pub async fn http_fingerprint(ip: IpAddr, open_ports: &[u16]) -> Option<String> 
         let request = format!(
             "GET / HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: LAN-Watch/0.1\r\nConnection: close\r\n\r\n"
         );
-        if stream.write_all(request.as_bytes()).await.is_err() {
-            continue;
+        match tokio::time::timeout(
+            Duration::from_millis(400),
+            stream.write_all(request.as_bytes()),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            _ => continue,
         }
         let mut buf = [0u8; 2048];
         let Ok(Ok(n)) =

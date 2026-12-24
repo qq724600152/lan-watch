@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const COOKIE_NAME: &str = "lw_session";
 /// 会话空闲 30 天后失效；每次访问会滑动续期。
@@ -21,10 +21,13 @@ pub const MAX_SESSIONS_PER_USER: usize = 10;
 const CLEANUP_INTERVAL_MS: i64 = 60_000;
 const MIN_PASSWORD_LEN: usize = 8;
 const MAX_PASSWORD_LEN: usize = 256;
+const MAX_USERNAME_LEN: usize = 32;
 /// 单个账号连续登录失败达到该次数后，锁定 LOGIN_LOCKOUT_MS。
 const MAX_LOGIN_FAILURES: u32 = 5;
-/// 登录失败锁定时长（毫秒）。
-const LOGIN_LOCKOUT_MS: i64 = 60_000;
+/// 登录失败锁定时长（使用单调时钟，系统校时回拨不会误锁账号）。
+const LOGIN_LOCKOUT: Duration = Duration::from_secs(60);
+/// 内存中的失败计数条目上限，防止未鉴权登录请求无界增长导致 OOM。
+const MAX_FAILURE_GATES: usize = 4096;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -53,6 +56,8 @@ pub enum AuthError {
     Invalid(String),
     /// 凭据错误（401），可回显给前端。
     Unauthorized(String),
+    /// 资源已存在（409），可回显给前端。
+    Conflict(String),
     /// 数据库/系统错误，仅写日志。
     Internal(anyhow::Error),
 }
@@ -69,14 +74,22 @@ impl From<rusqlite::Error> for AuthError {
     }
 }
 
+/// 单账号登录失败门闩：锁覆盖「检查锁定 -> 校验口令 -> 更新计数」，
+/// 消除并发请求同时通过检查导致限速绕过的 TOCTOU；计时用单调时钟避免校时误锁。
+#[derive(Default)]
+struct LoginGate {
+    failures: u32,
+    last_failure: Option<Instant>,
+}
+
 /// 账号与会话存储。与监控库分开存放，初始化/登录/清理均不触碰监控记录。
 #[derive(Clone)]
 pub struct Auth {
     conn: Arc<Mutex<Connection>>,
     dummy_hash: String,
     last_cleanup: Arc<AtomicI64>,
-    /// 登录失败计数（仅内存，不落库）：账号 -> (连续失败次数, 最近失败时间)。
-    failures: Arc<Mutex<HashMap<String, (u32, i64)>>>,
+    /// 登录失败计数（仅内存，不落库）：账号 -> 单账号门闩；条目数有上限。
+    failures: Arc<Mutex<HashMap<String, Arc<Mutex<LoginGate>>>>>,
 }
 
 impl Auth {
@@ -187,16 +200,28 @@ impl Auth {
     /// 首次安装创建管理员；已有账号时拒绝，避免覆盖或绕过。
     pub fn setup(&self, username: &str, password: &str) -> Result<Session, AuthError> {
         validate_credentials(username, password).map_err(AuthError::Invalid)?;
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("认证库锁被占用"))?;
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+            if count > 0 {
+                return Err(AuthError::Conflict("管理员账号已存在，请直接登录".into()));
+            }
+        }
+        // Argon2 在锁外计算，避免首次安装阻塞所有鉴权检查；
+        // 插入前在锁内复查 COUNT，保留并发 setup 的原子性。
+        let hash = hash_password(password)?;
+        let now = now_ms();
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("认证库锁被占用"))?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
         if count > 0 {
-            return Err(AuthError::Invalid("管理员账号已存在，请直接登录".into()));
+            return Err(AuthError::Conflict("管理员账号已存在，请直接登录".into()));
         }
-        let hash = hash_password(password)?;
-        let now = now_ms();
         conn.execute(
             "INSERT INTO users (username, password_hash, created_at) VALUES (?1, ?2, ?3)",
             params![username.trim(), hash, now],
@@ -205,53 +230,92 @@ impl Auth {
         self.create_session(username.trim(), now)
     }
 
+    /// 取单账号门闩；失败表有条目上限，先清理过期项，仍超限时拒绝新账号以约束内存。
+    fn gate_for(&self, user: &str) -> Result<Arc<Mutex<LoginGate>>, AuthError> {
+        let mut failures = self
+            .failures
+            .lock()
+            .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
+        if let Some(gate) = failures.get(user) {
+            return Ok(gate.clone());
+        }
+        failures.retain(|_, gate| {
+            gate.lock()
+                .map(|g| {
+                    g.failures == 0
+                        || g.last_failure
+                            .is_some_and(|at| at.elapsed() < LOGIN_LOCKOUT)
+                })
+                .unwrap_or(false)
+        });
+        if failures.len() >= MAX_FAILURE_GATES {
+            return Err(AuthError::Unauthorized(
+                "登录尝试过于频繁，请稍后再试".into(),
+            ));
+        }
+        let gate = Arc::new(Mutex::new(LoginGate::default()));
+        failures.insert(user.to_string(), gate.clone());
+        Ok(gate)
+    }
+
+    fn cleanup_failures(&self) {
+        if let Ok(mut failures) = self.failures.lock() {
+            failures.retain(|_, gate| {
+                gate.lock()
+                    .map(|g| {
+                        g.failures == 0
+                            || g.last_failure
+                                .is_some_and(|at| at.elapsed() < LOGIN_LOCKOUT)
+                    })
+                    .unwrap_or(false)
+            });
+        }
+    }
+
     pub fn login(&self, username: &str, password: &str) -> Result<Session, AuthError> {
         let user = username.trim();
-        let now = now_ms();
-        // 失败限速：连续失败达上限后锁定一段时间，在线暴力破解时
-        // 每账号最多每分钟尝试 5 次（锁定期间不做 Argon2 校验）。
-        {
-            let failures = self
-                .failures
-                .lock()
-                .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
-            if let Some((count, last)) = failures.get(user)
-                && *count >= MAX_LOGIN_FAILURES
-                && now - last < LOGIN_LOCKOUT_MS
-            {
-                return Err(AuthError::Unauthorized(
-                    "登录尝试过于频繁，请 1 分钟后再试".into(),
-                ));
-            }
+        // 未鉴权入口必须限制输入长度：既约束 Argon2 输入，也约束失败表键长。
+        if user.len() > MAX_USERNAME_LEN || password.len() > MAX_PASSWORD_LEN {
+            return Err(AuthError::Invalid("账号或密码过长".into()));
         }
-        let conn = self
-            .conn
+        let now = now_ms();
+        let gate = self.gate_for(user)?;
+        // 单账号门闩覆盖「检查锁定 -> 读哈希 -> Argon2 校验 -> 更新计数」，
+        // 消除并发请求绕过 5 次/分钟限速的 TOCTOU；认证库锁在查询后立即释放。
+        let mut state = gate
             .lock()
-            .map_err(|_| anyhow::anyhow!("认证库锁被占用"))?;
-        let stored: Option<String> = conn
-            .query_row(
+            .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
+        if state.failures >= MAX_LOGIN_FAILURES
+            && state
+                .last_failure
+                .is_some_and(|at| at.elapsed() < LOGIN_LOCKOUT)
+        {
+            return Err(AuthError::Unauthorized(
+                "登录尝试过于频繁，请 1 分钟后再试".into(),
+            ));
+        }
+        let stored: Option<String> = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| anyhow::anyhow!("认证库锁被占用"))?;
+            conn.query_row(
                 "SELECT password_hash FROM users WHERE username = ?1",
                 params![user],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional()?
+        };
         let hash = stored.as_deref().unwrap_or(&self.dummy_hash);
         let ok = verify_password(password, hash)?;
-        drop(conn);
         if !ok || stored.is_none() {
-            let mut failures = self
-                .failures
-                .lock()
-                .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
-            let entry = failures.entry(user.to_string()).or_insert((0, now));
-            entry.0 = entry.0.saturating_add(1);
-            entry.1 = now;
+            state.failures = state.failures.saturating_add(1);
+            state.last_failure = Some(Instant::now());
             return Err(AuthError::Unauthorized("账号或密码错误".into()));
         }
-        // 登录成功即清除该账号的失败计数。
-        if let Ok(mut failures) = self.failures.lock() {
-            failures.remove(user);
-        }
+        state.failures = 0;
+        state.last_failure = None;
+        drop(state);
         self.maybe_cleanup(now);
         self.create_session(user, now)
     }
@@ -299,6 +363,7 @@ impl Auth {
             });
         }
         self.last_cleanup.store(now, Ordering::Relaxed);
+        self.cleanup_failures();
         Ok(total)
     }
 
@@ -308,10 +373,7 @@ impl Auth {
             if let Err(err) = self.cleanup_sessions(now) {
                 tracing::warn!("登录会话清理失败: {err}");
             }
-            // 顺带清理已过锁定窗口的失败计数，避免内存里长期残留。
-            if let Ok(mut failures) = self.failures.lock() {
-                failures.retain(|_, (_, last_at)| now - *last_at < LOGIN_LOCKOUT_MS);
-            }
+            self.cleanup_failures();
         }
     }
 
@@ -460,7 +522,7 @@ mod tests {
         // 二次创建必须被拒绝
         assert!(matches!(
             auth.setup("other", "AnotherPass123!"),
-            Err(AuthError::Invalid(_))
+            Err(AuthError::Conflict(_))
         ));
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -516,13 +578,20 @@ mod tests {
         ));
         // 锁定窗口过后可正常登录，且成功登录会清除失败计数
         {
-            let mut failures = auth.failures.lock().unwrap();
-            for (_, last) in failures.values_mut() {
-                *last -= LOGIN_LOCKOUT_MS + 1;
+            let failures = auth.failures.lock().unwrap();
+            for gate in failures.values() {
+                let mut state = gate.lock().unwrap();
+                state.last_failure = Some(Instant::now() - LOGIN_LOCKOUT - Duration::from_secs(1));
             }
         }
         assert!(auth.login("admin", "StrongPass123!").is_ok());
-        assert!(auth.failures.lock().unwrap().is_empty());
+        assert!(
+            auth.failures
+                .lock()
+                .unwrap()
+                .values()
+                .all(|g| g.lock().unwrap().failures == 0)
+        );
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
@@ -544,6 +613,33 @@ mod tests {
             Err(AuthError::Invalid(_))
         ));
         assert!(auth.needs_setup().unwrap());
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn login_bounds_input_and_serializes_concurrent_lockout() {
+        let (auth, path) = temp_auth("concurrent_lockout");
+        auth.setup("admin", "StrongPass123!").unwrap();
+        assert!(matches!(
+            auth.login(&"x".repeat(2_000_000), "whatever"),
+            Err(AuthError::Invalid(_))
+        ));
+        assert!(matches!(
+            auth.login("admin", &"y".repeat(300)),
+            Err(AuthError::Invalid(_))
+        ));
+        // 并发 12 次错误口令不得以 TOCTOU 绕过 5 次/分钟锁定。
+        let handles: Vec<_> = (0..12)
+            .map(|_| {
+                let auth = auth.clone();
+                std::thread::spawn(move || auth.login("admin", "WrongPass123!").is_err())
+            })
+            .collect();
+        assert!(handles.into_iter().all(|h| h.join().unwrap()));
+        let locked = auth.login("admin", "StrongPass123!");
+        assert!(matches!(locked, Err(AuthError::Unauthorized(msg)) if msg.contains("频繁")));
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

@@ -793,7 +793,8 @@ impl Monitor {
     pub async fn snapshot(&self) -> anyhow::Result<Snapshot> {
         let cfg = self.config.read().await.clone();
         let scan = self.scan.read().await.clone();
-        let generated_at = now_ms();
+        // 与写入事件共用单调时钟，避免 NTP 回拨导致窗口查询漏掉近期会话与离线标记。
+        let generated_at = self.store.now_monotonic();
         // counts() 为 3 次全表 COUNT(*)，仅在 prune_now 定期刷新，避免每次快照全表扫描。
         let maintenance = self.maintenance.read().await.clone();
 

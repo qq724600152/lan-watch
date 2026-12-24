@@ -10,6 +10,7 @@
   let snapshot = null;
   let socket = null;
   let reconnectTimer = null;
+  let wsReconnectDelay = 1000;
   let selectedIp = null;
   let currentDomain = 'all';
   let occupancy = null;
@@ -40,6 +41,19 @@
   // 数字归一化：后端字段缺失或异常时不能直出 NaN% / undefinedms。
   const num = (v, fallback = 0) => Number.isFinite(Number(v)) ? Number(v) : fallback;
   const pct = (v) => Number.isFinite(Number(v)) ? `${(Number(v) * 100).toFixed(1)}%` : '--';
+  // 合并详情完整历史与快照增量，按 ts|kind 去重并保留最新 500 条，防止历史冻结或降级。
+  const mergeEvents = (full, incremental) => {
+    const seen = new Set();
+    const out = [];
+    for (const event of [...full, ...incremental]) {
+      const key = `${event.ts}|${event.kind}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(event);
+    }
+    out.sort((a, b) => num(a.ts) - num(b.ts));
+    return out.slice(-500);
+  };
   const trackTimer = (fn, ms) => {
     const id = setTimeout(() => { pendingTimers.delete(id); fn(); }, ms);
     pendingTimers.add(id);
@@ -120,7 +134,13 @@
         ro.observe($(id));
       }
     }
-    window.addEventListener('pagehide', () => Object.values(charts).forEach((chart) => chart.dispose()));
+    // bfcache 恢复不重载脚本：persisted=true 时保留实例，仅重算尺寸。
+    window.addEventListener('pagehide', (event) => {
+      if (!event.persisted) Object.values(charts).forEach((chart) => chart.dispose());
+    });
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) requestAnimationFrame(resizeCharts);
+    });
   }
 
   function ensureDeviceChart() {
@@ -423,9 +443,15 @@
     const keys = ['ip', 'mac', 'hostname', 'status', 'latency', 'method', 'uptime', 'availability', 'sessions', 'last_seen'];
     if (!rows.length) {
       tableRows.clear();
-      tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);padding:30px">没有匹配的设备</td></tr>';
+      tbody.replaceChildren();
+      const empty = document.createElement('tr');
+      empty.dataset.empty = '1';
+      empty.innerHTML = '<td colspan="10" style="text-align:center;color:var(--muted);padding:30px">没有匹配的设备</td>';
+      tbody.appendChild(empty);
       return;
     }
+    const placeholder = tbody.querySelector('tr[data-empty]');
+    if (placeholder) placeholder.remove();
     const keep = new Set();
     rows.forEach((d, index) => {
       keep.add(d.ip);
@@ -659,8 +685,12 @@
     renderGrid(snapshot);
     if (selectedIp && !$('detail-overlay').hidden) {
       const device = data.devices.find((d) => d.ip === selectedIp);
-      // 优先使用详情弹窗已加载的完整 500 条历史，不被快照的 200 条 recent_events 降级覆盖。
-      if (device) renderDetail(device, detailHistory.get(selectedIp) || data.recent_events);
+      // 以完整 500 条详情历史为底，合并快照中的新事件，既不被 200 条降级覆盖也不冻结。
+      if (device) {
+        const merged = mergeEvents(detailHistory.get(selectedIp) || [], data.recent_events || []);
+        detailHistory.set(selectedIp, merged);
+        renderDetail(device, merged);
+      }
     }
   }
 
@@ -690,11 +720,17 @@
   }
 
   function connectWebSocket() {
+    if (socket) {
+      const old = socket;
+      socket = null;
+      old.close();
+    }
     const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${scheme}//${location.host}/ws`);
     socket = ws;
     ws.onopen = () => {
       if (socket !== ws) return;
+      wsReconnectDelay = 1000;
       $('live-chip').classList.remove('offline');
       $('live-text').textContent = '实时连接';
     };
@@ -718,7 +754,10 @@
         .then((res) => res.json())
         .then((data) => { if (data.needs_setup || !data.authenticated) showAuth(data); })
         .catch(() => {});
-      reconnectTimer = setTimeout(connectWebSocket, 3000);
+      // 指数退避 + 抖动，避免服务端故障时每 3 秒固定重试风暴。
+      const delay = wsReconnectDelay + Math.floor(Math.random() * 400);
+      wsReconnectDelay = Math.min(wsReconnectDelay * 2, 30_000);
+      reconnectTimer = setTimeout(connectWebSocket, delay);
     };
     // 闭包引用本实例：若旧连接的 error 在新连接建立后才触发，
     // 直接读全局 socket 会误关新连接（或在已置 null 时抛异常）。
@@ -895,13 +934,16 @@
         itemStyle: { color: quadrantOf(row).color },
       };
     });
+    // merge 模式下 title:{} 不会清除既有 text，必须显式 show:false。
+    const titleOpt = rows.length ? { show: false, text: '' } : {
+      show: true,
+      text: '没有匹配的 IP', left: 'center', top: 'middle',
+      textStyle: { color: '#8c9ab4', fontSize: 13, fontWeight: 'normal' },
+    };
     const base = {
       animation: false,
       grid: { left: 78, right: 28, top: 22, bottom: 52 },
-      title: rows.length ? {} : {
-        text: '没有匹配的 IP', left: 'center', top: 'middle',
-        textStyle: { color: '#8c9ab4', fontSize: 13, fontWeight: 'normal' },
-      },
+      title: titleOpt,
       tooltip: {
         ...tooltipStyle,
         formatter: (p) => {
@@ -947,7 +989,7 @@
       }],
     };
     if (filterOnly && charts.occupancy.getOption().series?.length) {
-      charts.occupancy.setOption({ series: [base.series[0]] }, chartUpdate);
+      charts.occupancy.setOption({ title: titleOpt, series: [base.series[0]] }, chartUpdate);
     } else {
       charts.occupancy.resize();
       charts.occupancy.setOption(base, chartUpdate);
@@ -973,7 +1015,9 @@
           renderGrid(snapshot);
           if (selectedIp && !$('detail-overlay').hidden) {
             const device = rawSnapshot?.devices.find((d) => d.ip === selectedIp);
-            if (device) renderDetail(device, detailHistory.get(selectedIp) || snapshot.recent_events);
+            const merged = mergeEvents(detailHistory.get(selectedIp) || [], snapshot.recent_events || []);
+            detailHistory.set(selectedIp, merged);
+            renderDetail(device, merged);
           }
         }
       })
@@ -991,7 +1035,7 @@
         || num(b.online_events) - num(a.online_events)
         || String(a.mac).localeCompare(String(b.mac));
     });
-    const sig = JSON.stringify([access.window_label, access.lan_count, access.wifi_count, items.map((i) => [i.mac, i.kind, i.online_events, i.reason])]);
+    const sig = JSON.stringify([access.window_label, access.thresholds, access.lan_count, access.wifi_count, items.map((i) => [i.mac, i.kind, i.online_events, i.reason])]);
     if (sig === lastAccessSignature) return;
     lastAccessSignature = sig;
     $('access-summary').innerHTML = `
@@ -1267,7 +1311,10 @@
     if (!overlay || overlay.hidden) return;
     overlay.hidden = true;
     $('grid-tooltip').hidden = true;
-    if (id === 'detail-overlay') selectedIp = null;
+    if (id === 'detail-overlay') {
+      if (selectedIp) detailHistory.delete(selectedIp);
+      selectedIp = null;
+    }
     const trigger = id === 'config-overlay' ? $('btn-config') : null;
     if (trigger) trigger.focus();
   }
@@ -1283,6 +1330,13 @@
       socket = null;
       old.close();
     }
+    // 会话失效时关闭所有业务弹窗与 tooltip，避免旧表单/设备信息悬浮在登录层之上。
+    closeOverlay('config-overlay');
+    closeOverlay('detail-overlay');
+    $('grid-tooltip').hidden = true;
+    $('config-msg').textContent = '';
+    $('config-msg').classList.remove('error');
+    detailHistory.clear();
     $('auth-overlay').hidden = false;
     $('auth-user').hidden = true;
     $('btn-logout').hidden = true;
@@ -1299,6 +1353,10 @@
   function startApp(username) {
     authRequired = false;
     clearTrackedTimers();
+    wsReconnectDelay = 1000;
+    // 清掉 showAuth/扫描中定时器被取消后残留的按钮状态。
+    $('btn-scan').disabled = false;
+    $('btn-scan').textContent = '立即扫描';
     $('auth-overlay').hidden = true;
     $('auth-user').hidden = false;
     $('auth-user').textContent = username || '管理员';
@@ -1370,12 +1428,17 @@
       startApp(result.data.username);
     });
     $('btn-logout').addEventListener('click', async () => {
-      const result = await postAuth('/api/logout', {});
-      if (!result.ok) {
-        // 注销失败（如会话已失效）时不阻塞，仍回到登录页
-        console.error('注销请求失败:', result.data);
+      try {
+        const result = await postAuth('/api/logout', {});
+        if (!result.ok) {
+          // 注销失败（如会话已失效）时不阻塞，仍回到登录页
+          console.error('注销请求失败:', result.data);
+        }
+      } catch (err) {
+        console.error('注销请求网络异常:', err);
+      } finally {
+        location.reload();
       }
-      location.reload();
     });
   }
 

@@ -355,6 +355,12 @@ impl Store {
         self.last_ts.fetch_max(ts, Ordering::SeqCst).max(ts)
     }
 
+    /// 与写入事件保持同一单调时钟的「当前时间」，供所有按时间戳查询的读接口使用，
+    /// 避免系统时钟回拨时查询窗口落在已写入事件之前。
+    pub fn now_monotonic(&self) -> i64 {
+        self.monotonic_ts(now_ms())
+    }
+
     /// 记录看门狗 / 即时复核中的成功探测：清零连续失败计数，避免偶发扫描丢包
     /// 被误累计为「连续失败」而提前判离线；同时刷新最近探测时间与在线使用段。
     pub fn record_probe_success(&self, ips: &[String], ts: i64) -> anyhow::Result<()> {
@@ -593,7 +599,9 @@ impl Store {
                         params![key, ip_to_num(result.ip), ts, mac],
                     )?;
                     let id = tx.last_insert_rowid();
-                    (id, false, None, 0, 0, 0, None, None, false)
+                    // 新设备的首次使用区间必须带上已写入 devices.mac 的 MAC，
+                    // 否则接入分类与 48h MAC 变化检测会漏掉首段。
+                    (id, false, None, 0, 0, 0, None, mac.clone(), false)
                 }
             };
 
@@ -985,10 +993,9 @@ impl Store {
     ) -> anyhow::Result<OccupancyDto> {
         let to = self.monotonic_ts(now_ms());
         let bucket_ms = (bucket_secs.clamp(300, 21_600) as i64) * 1000;
-        let span = (span_secs.clamp(300, 604_800) as i64)
-            * 1000
-                .min((retention_days.max(1) as i64) * 86_400_000)
-                .max(bucket_ms);
+        let span = ((span_secs.clamp(300, 604_800) as i64) * 1000)
+            .min((retention_days.max(1) as i64) * 86_400_000)
+            .max(bucket_ms);
         let buckets = ((span + bucket_ms - 1) / bucket_ms).clamp(1, 720) as usize;
         let from = to - buckets as i64 * bucket_ms;
         let subnet = cidr.unwrap_or("全部网段").to_string();
@@ -2112,6 +2119,34 @@ mod tests {
         let all = store.device_events("127.0.0.9", 10).unwrap();
         assert_eq!(all[0].ts, 5_000);
         assert_eq!(all[1].ts, 5_000);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn occupancy_honors_minutes_and_retention_window() {
+        let (store, path) = temp_store("occupancy_span");
+        // 30 分钟窗口 + 30 分钟桶 = 1 桶；24 小时窗口 + 30 分钟桶 = 48 桶。
+        let short = store.occupancy(None, 1_800, 1_800, 90).unwrap();
+        assert_eq!(short.buckets.len(), 1);
+        let day = store.occupancy(None, 86_400, 1_800, 90).unwrap();
+        assert_eq!(day.buckets.len(), 48);
+        // 30 天请求在 2 天保留期下应被钳到 48 桶（1 小时桶）。
+        let capped = store.occupancy(None, 30 * 86_400, 3_600, 2).unwrap();
+        assert_eq!(capped.buckets.len(), 48);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn first_usage_segment_keeps_mac_for_new_device() {
+        let (store, path) = temp_store("first_usage_mac");
+        let mut arp = HashMap::new();
+        arp.insert(probe(true, 1.0).ip, "AA:BB:CC:DD:EE:FF".to_string());
+        store
+            .apply_sweep(&[probe(true, 1.0)], &arp, 1, 2_000, &HashSet::new())
+            .unwrap();
+        let usage = store.device_usage("127.0.0.9", 10).unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         cleanup(&path);
     }
 }

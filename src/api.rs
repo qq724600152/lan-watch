@@ -1,7 +1,7 @@
 use crate::auth::{self, Auth, AuthError, AuthStatus};
 use crate::config::{Config, ConfigPatch};
 use crate::monitor::{Monitor, Snapshot, WsMessage};
-use crate::store::{EventDto, now_ms};
+use crate::store::EventDto;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -150,31 +150,48 @@ fn auth_error(err: AuthError) -> ApiError {
             status: StatusCode::UNAUTHORIZED,
             message: msg,
         },
+        AuthError::Conflict(msg) => ApiError {
+            status: StatusCode::CONFLICT,
+            message: msg,
+        },
         AuthError::Internal(err) => ApiError::from(err),
     }
 }
 
+fn same_origin_authority(value: &str, host: &str) -> bool {
+    let authority = value
+        .split("://")
+        .nth(1)
+        .unwrap_or(value)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    authority.eq_ignore_ascii_case(host)
+}
+
+/// CSRF 纵深防御：浏览器写请求必带 Origin / Referer / Sec-Fetch-Site 之一，
+/// 三者全缺且 User-Agent 为浏览器时拒绝（覆盖代理剥离来源头的场景）；
+/// 命令行 curl 等非浏览器客户端（无浏览器 UA）继续放行。
 fn csrf_ok(headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
         && site == "cross-site"
     {
         return false;
     }
-    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
-    {
-        let origin_host = origin
-            .split("://")
-            .nth(1)
-            .unwrap_or("")
-            .split('/')
-            .next()
-            .unwrap_or("");
-        if !origin_host.eq_ignore_ascii_case(host) {
-            return false;
-        }
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        return same_origin_authority(origin, host);
     }
-    true
+    if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+        return same_origin_authority(referer, host);
+    }
+    let browser_ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.contains("Mozilla/"));
+    !browser_ua
 }
 
 /// 除静态页面与认证入口外，所有 API 与 WebSocket 均需有效会话 Cookie；
@@ -330,10 +347,10 @@ async fn events(
 ) -> ApiResult<Json<Value>> {
     let limit = query.limit.unwrap_or(200).clamp(1, 10_000);
     let hours = query.hours.unwrap_or(24).clamp(1, 24 * 365);
-    let rows: Vec<EventDto> = state
-        .monitor
-        .store
-        .events(limit, now_ms() - hours as i64 * 3_600_000)?;
+    let rows: Vec<EventDto> = state.monitor.store.events(
+        limit,
+        state.monitor.store.now_monotonic() - hours as i64 * 3_600_000,
+    )?;
     Ok(Json(json!({ "events": rows })))
 }
 
@@ -398,7 +415,7 @@ async fn update_config(
             ),
             Err(err) => {
                 tracing::warn!("配置更新后立即清理失败: {err}");
-                format!("，立即清理失败：{err}")
+                "，立即清理失败，请查看服务日志".to_string()
             }
         }
     } else {
@@ -442,17 +459,20 @@ async fn occupancy(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let cfg = state.monitor.config.read().await;
+    let retention = state.monitor.config.read().await.history_retention_days;
     let span_secs = match query.minutes {
         Some(minutes) => minutes.clamp(5, 10_080) * 60,
         None => query.hours.unwrap_or(24).clamp(1, 720) * 3600,
     };
-    let data = state.monitor.store.occupancy(
-        subnet,
-        span_secs,
-        query.bucket.unwrap_or(1800),
-        cfg.history_retention_days,
-    )?;
+    let bucket = query.bucket.unwrap_or(1800);
+    let subnet = subnet.map(str::to_string);
+    let store = state.monitor.store.clone();
+    // 同步 SQLite 窗口读取放进 blocking 池，且不持有 config 读锁，避免阻塞配置热更新。
+    let data = tokio::task::spawn_blocking(move || {
+        store.occupancy(subnet.as_deref(), span_secs, bucket, retention)
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("占用图查询任务失败: {err}"))??;
     Ok(Json(data))
 }
 
@@ -477,11 +497,11 @@ async fn access_classification(
     {
         return Err(bad_request(format!("非法网段: {cidr}")));
     }
-    let data =
-        state
-            .monitor
-            .store
-            .access_classification(crate::store::now_ms(), &thresholds, subnet)?;
+    let data = state.monitor.store.access_classification(
+        state.monitor.store.now_monotonic(),
+        &thresholds,
+        subnet,
+    )?;
     Ok(Json(data))
 }
 
@@ -497,10 +517,11 @@ async fn ws_handler(
 
 async fn handle_socket(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
     let mut rx = state.monitor.tx.subscribe();
-    // 每 30 秒复核一次会话：升级后的 WebSocket 不能永久绕过登录态。
+    // 每 2 秒复核一次会话：升级后的 WebSocket 不能永久绕过登录态，
+    // 注销/过期后最多 2 秒断开，不再有最长 30 秒的数据推送窗口。
     let mut auth_tick = tokio::time::interval_at(
-        tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-        std::time::Duration::from_secs(30),
+        tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(2),
     );
     match state.monitor.snapshot().await {
         Ok(data) => {

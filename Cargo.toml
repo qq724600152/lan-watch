@@ -21,7 +21,7 @@ sha2 = "0.10.9"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 surge-ping = "0.9.1"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process"] }
 toml = "1.2.3"
 tower-http = { version = "0.7.1", features = ["cors"] }
 tracing = "0.1.45"

@@ -5,11 +5,11 @@ use ipnet::{IpNet, Ipv4Net};
 use rand::random;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use surge_ping::{Client, Config as PingConfig, PingIdentifier, PingSequence};
 use tokio::net::TcpStream;
+use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 #[derive(Debug, Clone)]
@@ -306,11 +306,11 @@ pub fn expand_targets(subnets: &[String], excluded: &[IpAddr]) -> anyhow::Result
 /// `arp -a` 子进程可能挂起（PATH 异常、nsswitch 卡顿等），统一套超时，
 /// 避免 spawn_blocking 线程与扫描主循环被永久拖死。
 pub async fn read_arp_cache() -> HashMap<IpAddr, String> {
-    let task = tokio::task::spawn_blocking(|| {
-        let mut map = HashMap::new();
-        if let Ok(output) = Command::new("arp").arg("-a").output()
-            && output.status.success()
-        {
+    let mut map = HashMap::new();
+    // kill_on_drop 保证超时后子进程被终止，不泄漏阻塞线程、子进程与管道 FD。
+    let child = Command::new("arp").arg("-a").kill_on_drop(true).output();
+    match tokio::time::timeout(Duration::from_secs(5), child).await {
+        Ok(Ok(output)) if output.status.success() => {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
                 let ip = line.split_whitespace().find_map(|token| {
@@ -325,36 +325,28 @@ pub async fn read_arp_cache() -> HashMap<IpAddr, String> {
                 }
             }
         }
-        #[cfg(target_os = "linux")]
-        if let Ok(text) = std::fs::read_to_string("/proc/net/arp") {
-            for line in text.lines().skip(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() < 4 {
-                    continue;
-                }
-                let Ok(ip) = cols[0].parse::<IpAddr>() else {
-                    continue;
-                };
-                if let Some(mac) = looks_like_mac(cols[3])
-                    && mac != "00:00:00:00:00:00"
-                {
-                    map.insert(ip, mac);
-                }
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => tracing::debug!("读取 arp -a 失败，改用 /proc/net/arp: {err}"),
+        Err(_) => tracing::warn!("读取系统 ARP 缓存超时（arp 命令疑似挂起），本轮跳过"),
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(text) = std::fs::read_to_string("/proc/net/arp") {
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let Ok(ip) = cols[0].parse::<IpAddr>() else {
+                continue;
+            };
+            if let Some(mac) = looks_like_mac(cols[3])
+                && mac != "00:00:00:00:00:00"
+            {
+                map.insert(ip, mac);
             }
         }
-        map
-    });
-    match tokio::time::timeout(Duration::from_secs(5), task).await {
-        Ok(Ok(map)) => map,
-        Ok(Err(err)) => {
-            tracing::warn!("读取系统 ARP 缓存任务失败: {err}");
-            HashMap::new()
-        }
-        Err(_) => {
-            tracing::warn!("读取系统 ARP 缓存超时（arp 命令疑似挂起），本轮跳过");
-            HashMap::new()
-        }
     }
+    map
 }
 
 fn looks_like_mac(token: &str) -> Option<String> {

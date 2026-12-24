@@ -11,19 +11,33 @@ CFG="$PKG_ETC/config.toml"
 DATA_DIR="$PKG_VAR/data"
 TPL="$APP_DIR/config.toml"
 
-mkdir -p "$PKG_ETC" "$DATA_DIR" "$PKG_TMP"
+sed_escape() {
+    printf '%s' "$1" | sed -e 's/[\\&|"]/\\&/g'
+}
+
+fail() {
+    echo "[lan-watch] 安装初始化失败: $1" >&2
+    exit 1
+}
+
+mkdir -p "$PKG_ETC" "$DATA_DIR" "$PKG_TMP" || fail "无法创建配置/数据目录"
 chmod +x "$APP_DIR/lan-watch-x86_64" 2>/dev/null || true
 
 if [ ! -f "$CFG" ]; then
+    CFG_TMP="${CFG}.init.$$"
     if [ -f "$TPL" ]; then
-        cp "$TPL" "$CFG"
+        cp "$TPL" "$CFG_TMP" || fail "无法复制默认配置模板"
+        port_esc=$(sed_escape "${PORT}")
+        data_esc=$(sed_escape "${DATA_DIR}")
         sed -i \
             -e 's|^listen[[:space:]]*=.*|listen = "0.0.0.0"|' \
-            -e "s|^port[[:space:]]*=.*|port = ${PORT}|" \
-            -e "s|^data_dir[[:space:]]*=.*|data_dir = \"${DATA_DIR}\"|" \
-            "$CFG"
+            -e 's|^# 监听地址。默认 "127.0.0.1" = 只允许本机访问（推荐）。|# 监听地址。飞牛 FPK 默认 "0.0.0.0"（NAS 局域网访问）；Windows/源码默认 127.0.0.1。|' \
+            -e "s|^port[[:space:]]*=.*|port = ${port_esc}|" \
+            -e "s|^data_dir[[:space:]]*=.*|data_dir = \"${data_esc}\"|" \
+            "$CFG_TMP" || { rm -f "$CFG_TMP"; fail "无法写入初始配置"; }
     else
-        printf 'listen = "0.0.0.0"\nport = %s\ndata_dir = "%s"\nsubnets = []\n' "$PORT" "$DATA_DIR" > "$CFG"
+        printf 'listen = "0.0.0.0"\nport = %s\ndata_dir = "%s"\nsubnets = []\n' "$PORT" "$DATA_DIR" > "$CFG_TMP" || fail "无法生成初始配置"
     fi
+    mv -f "$CFG_TMP" "$CFG" || { rm -f "$CFG_TMP"; fail "无法提交初始配置"; }
 fi
 exit 0

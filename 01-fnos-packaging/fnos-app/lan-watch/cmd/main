@@ -20,6 +20,11 @@ LOG_FILE="$PKG_VAR/lan-watch.log"
 PID_FILE="$PKG_VAR/lan-watch.pid"
 PORT="${TRIM_SERVICE_PORT:-8787}"
 
+# 转义 sed 替换串中的元字符，避免 TRIM_PKGVAR 路径含 & \ | " 时破坏配置。
+sed_escape() {
+    printf '%s' "$1" | sed -e 's/[\\&|"]/\\&/g'
+}
+
 log_msg() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null || true
 }
@@ -37,10 +42,14 @@ ensure_layout() {
         if [ -f "${TPL}" ]; then
             cp "${TPL}" "${CFG}" || { fail_msg "无法复制默认配置模板"; return 1; }
             # 飞牛环境默认允许 NAS 局域网访问；用户可在 Web 或 config.toml 改回 127.0.0.1
+            local port_esc data_esc
+            port_esc=$(sed_escape "${PORT}")
+            data_esc=$(sed_escape "${DATA_DIR}")
             sed -i \
                 -e 's|^listen[[:space:]]*=.*|listen = "0.0.0.0"|' \
-                -e "s|^port[[:space:]]*=.*|port = ${PORT}|" \
-                -e "s|^data_dir[[:space:]]*=.*|data_dir = \"${DATA_DIR}\"|" \
+                -e 's|^# 监听地址。默认 "127.0.0.1" = 只允许本机访问（推荐）。|# 监听地址。飞牛 FPK 默认 "0.0.0.0"（NAS 局域网访问）；Windows/源码默认 127.0.0.1。|' \
+                -e "s|^port[[:space:]]*=.*|port = ${port_esc}|" \
+                -e "s|^data_dir[[:space:]]*=.*|data_dir = \"${data_esc}\"|" \
                 "${CFG}" || { fail_msg "无法写入初始配置"; return 1; }
         else
             cat > "${CFG}" <<EOF
@@ -131,9 +140,9 @@ start_process() {
         return 1
     fi
 
-    # 就绪探测：最多等待 20 秒
+    # 就绪探测：与 health.json 的 startup_timeout_seconds=60 对齐（含上方 1 秒等待）。
     local i
-    for i in $(seq 1 20); do
+    for i in $(seq 1 55); do
         if ! is_running_pid "${pid}"; then
             rm -f "${PID_FILE}"
             fail_msg "进程在就绪探测期间退出，请查看 ${LOG_FILE}"
@@ -151,30 +160,85 @@ start_process() {
         sleep 1
     done
 
-    fail_msg "20 秒内未能通过 HTTP 就绪探测（http://127.0.0.1:${PORT}/）"
+    # 超时必须清理残留进程与 PID 文件，否则下次 start 会把不健康进程误判为运行正常。
+    kill -TERM "${pid}" 2>/dev/null || true
+    local wait_count=0
+    while is_running_pid "${pid}" && [ "${wait_count}" -lt 5 ]; do
+        sleep 1
+        wait_count=$((wait_count + 1))
+    done
+    if is_running_pid "${pid}"; then
+        kill -KILL "${pid}" 2>/dev/null || true
+        sleep 1
+    fi
+    rm -f "${PID_FILE}"
+    fail_msg "55 秒内未能通过 HTTP 就绪探测（http://127.0.0.1:${PORT}/），已终止残留进程"
     return 1
+}
+
+# PID 文件丢失时从 /proc 兜底定位本机程序进程，避免 stop 静默跳过。
+find_running_pids() {
+    local cmdline pid
+    for cmdline in /proc/[0-9]*/cmdline; do
+        [ -r "${cmdline}" ] || continue
+        pid="${cmdline#/proc/}"
+        pid="${pid%/cmdline}"
+        if tr '\0' ' ' < "${cmdline}" 2>/dev/null | grep -q "lan-watch-x86_64"; then
+            printf '%s\n' "${pid}"
+        fi
+    done
 }
 
 stop_process() {
     log_msg "Stopping lan-watch ..."
+    local pids=""
     if [ -f "${PID_FILE}" ]; then
         local pid
         pid=$(tr -d '[:space:]' < "${PID_FILE}")
         if is_running_pid "${pid}"; then
-            kill -TERM "${pid}" 2>/dev/null || true
-            local count=0
-            while is_running_pid "${pid}" && [ "${count}" -lt 10 ]; do
-                sleep 1
-                count=$((count + 1))
-            done
-            if is_running_pid "${pid}"; then
-                kill -KILL "${pid}" 2>/dev/null || true
-                sleep 1
-            fi
-            log_msg "Stopped pid=${pid}"
+            pids="${pid}"
         fi
         rm -f "${PID_FILE}"
     fi
+    if [ -z "${pids}" ]; then
+        pids=$(find_running_pids)
+    fi
+    if [ -z "${pids}" ]; then
+        return 0
+    fi
+    local pid
+    for pid in ${pids}; do
+        kill -TERM "${pid}" 2>/dev/null || true
+    done
+    local count=0
+    while [ "${count}" -lt 10 ]; do
+        local alive=""
+        for pid in ${pids}; do
+            if is_running_pid "${pid}"; then
+                alive="${alive} ${pid}"
+            fi
+        done
+        [ -z "${alive}" ] && break
+        sleep 1
+        count=$((count + 1))
+    done
+    local still=""
+    for pid in ${pids}; do
+        if is_running_pid "${pid}"; then
+            kill -KILL "${pid}" 2>/dev/null || true
+            still="${still} ${pid}"
+        fi
+    done
+    if [ -n "${still}" ]; then
+        sleep 1
+        for pid in ${still}; do
+            if is_running_pid "${pid}"; then
+                fail_msg "进程 ${pid} 强杀后仍存活，停止失败"
+                return 1
+            fi
+        done
+    fi
+    log_msg "Stopped pid=${pids}"
     return 0
 }
 

@@ -306,6 +306,9 @@ impl Config {
         self.ports.retain(|p| *p != 0);
         self.ports.sort_unstable();
         self.ports.dedup();
+        if self.ports.len() > 32 {
+            self.ports.truncate(32);
+        }
         for subnet in &self.subnets {
             subnet
                 .trim()
@@ -317,8 +320,8 @@ impl Config {
                 .parse::<IpAddr>()
                 .map_err(|_| anyhow::anyhow!("exclude_ips 中存在非法 IP: {ip}"))?;
         }
-        if !self.enable_icmp && !self.enable_tcp {
-            anyhow::bail!("enable_icmp 与 enable_tcp 不能同时为 false");
+        if !self.enable_icmp && (!self.enable_tcp || self.ports.is_empty()) {
+            anyhow::bail!("至少需保留一种有效探测方式：启用 ICMP，或启用 TCP 并配置非空端口");
         }
         Ok(())
     }
@@ -483,6 +486,23 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+        // 只开 TCP 但端口为空也无法产生任何有效探测。
+        let mut cfg = Config {
+            enable_icmp: false,
+            ports: vec![],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn validate_caps_ports_to_prevent_connection_storm() {
+        let mut cfg = Config {
+            ports: (1..=65535).collect(),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.ports.len(), 32);
     }
 
     #[test]

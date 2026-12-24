@@ -85,6 +85,8 @@ cargo build --release
 **重新构建 FPK**
 
 ```powershell
+# 0. 前置：安装官方 fnpack 1.0.4，将 fnpack.exe 放到 01-fnos-packaging/fnpack/fnpack.exe
+#    （该目录被 .gitignore 忽略，不会随仓库分发；也可用环境变量 FNPACK 指定路径）
 # 1. 交叉编译 Linux x86_64 发布版（cargo-zigbuild）
 cargo zigbuild --release --target x86_64-unknown-linux-gnu
 # 2. 用官方 fnpack 打包，自动校验 Cargo.toml 与 manifest 版本一致
@@ -98,8 +100,8 @@ python .\01-fnos-packaging\build_fpk.py
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `listen` | `127.0.0.1` | 仅本机访问；显式设 `0.0.0.0` / `::` 才对局域网开放（需重启） |
-| `port` | `8787` | Web 端口（需重启） |
-| `data_dir` | `data` | 数据库目录（需重启） |
+| `port` | `8787` | Web 端口（需重启；飞牛 FPK 下由 `TRIM_SERVICE_PORT` 固定，改 `config.toml` 不生效） |
+| `data_dir` | `data` | 数据库目录（需重启；飞牛 FPK 下由 `TRIM_PKGVAR/data` 固定，改 `config.toml` 不生效） |
 | `subnets` | `[]` | 待扫描 CIDR，首次需手动填写；留空不扫描 |
 | `exclude_ips` | `[]` | 排除 IP |
 | `scan_interval_secs` | `10` | 扫描间隔（秒） |
@@ -149,7 +151,7 @@ python .\01-fnos-packaging\build_fpk.py
 
 ## HTTP 接口
 
-除 `/api/auth/me`、`/api/setup`、`/api/login` 外，所有 `/api/*` 与 `/ws` 均需有效登录会话；写接口与 `/api/scan` 额外做同源 CSRF 校验。`/api/login` 连续失败 5 次后按账号锁定 1 分钟（仅内存计数，不落库）；`/ws` 连接建立后每 30 秒复核一次会话，过期或在别处注销会自动断开。
+除 `/api/auth/me`、`/api/setup`、`/api/login` 外，所有 `/api/*` 与 `/ws` 均需有效登录会话；写接口与 `/api/scan` 额外做同源 CSRF 校验。`/api/login` 连续失败 5 次后按账号锁定 1 分钟（仅内存计数，不落库）；`/ws` 连接建立后每 2 秒复核一次会话，过期或在别处注销会自动断开。
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -166,7 +168,7 @@ python .\01-fnos-packaging\build_fpk.py
 | GET | `/api/scan` | 立即触发一轮扫描 |
 | GET | `/api/occupancy?subnet=192.168.1.0/24&minutes=1440&bucket=1800` | 坐席占用点阵四象图数据与汇总（`minutes` 优先，兼容旧 `hours`，范围 5 分钟 ~ 7 天） |
 | GET | `/api/access?minutes=1440&subnet=192.168.1.0/24` | 接入类型分类（30 分钟 ~ 7 天，默认按 `access_window_minutes`，可按域网段过滤，返回窗口、阈值、按 MAC 的在线率/上线次数/短会话与判定依据） |
-| WS | `/ws` | 实时快照与事件推送（每 30 秒复核会话，过期/注销自动断开） |
+| WS | `/ws` | 实时快照与事件推送（每 2 秒复核会话，过期/注销自动断开） |
 
 `snapshot.access` 与 `/api/access` 返回 `window_label`、`thresholds`、`by_mac`、`lan_count`、`wifi_count`，每条 `by_mac` 含 `kind`（`lan` / `wifi` / `unknown`）、合并后的 `online_ms`、`online_rate`、`online_events`、`short_sessions` 与带窗口口径的 `reason`。分类先判 LAN（在线率 ≥90%），再判疑似 WiFi（多次上线或多次短会话），避免频繁重启的有线设备被误标为 WiFi。
 
