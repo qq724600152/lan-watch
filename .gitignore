@@ -6,3 +6,4 @@
 /01-fnos-packaging/fnpack/
 /01-fnos-packaging/fnos-app/lan-watch/app/lan-watch-x86_64
 /01-fnos-packaging/fnos-app/lan-watch/app/config.toml
+/*.lnk
