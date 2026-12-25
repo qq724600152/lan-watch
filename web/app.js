@@ -37,16 +37,44 @@
   let renderQueued = false;
   let latestRenderData = null;
   let lastAccessSignature = '';
+  const fetchErrors = new Map();
+  let lastFocused = null;
+
+  function syncOverlayState() {
+    const any = [...document.querySelectorAll('.overlay')].some((o) => !o.hidden);
+    document.body.style.overflow = any ? 'hidden' : '';
+    return any;
+  }
+
+  function setFetchError(key, message) {
+    if (message) fetchErrors.set(key, message);
+    else fetchErrors.delete(key);
+    const box = $('fetch-error');
+    if (box) {
+      const list = [...fetchErrors.values()];
+      box.hidden = list.length === 0;
+      box.textContent = list.join('；');
+    }
+    if (fetchErrors.has('snapshot')) {
+      $('live-chip').classList.add('offline');
+      $('live-text').textContent = '数据可能已过期';
+    } else if (!fetchErrors.size && !authRequired && socket?.readyState === WebSocket.OPEN) {
+      $('live-chip').classList.remove('offline');
+      $('live-text').textContent = '实时连接';
+    }
+  }
 
   // 数字归一化：后端字段缺失或异常时不能直出 NaN% / undefinedms。
   const num = (v, fallback = 0) => Number.isFinite(Number(v)) ? Number(v) : fallback;
   const pct = (v) => Number.isFinite(Number(v)) ? `${(Number(v) * 100).toFixed(1)}%` : '--';
-  // 合并详情完整历史与快照增量，按 ts|kind 去重并保留最新 500 条，防止历史冻结或降级。
-  const mergeEvents = (full, incremental) => {
+  // 合并详情完整历史与快照增量：按 IP 严格过滤（快照 recent_events 是全网事件），
+  // 去重键含 ip，保留最新 500 条，防止历史冻结、降级或混入其它设备事件。
+  const mergeEvents = (full, incremental, ip) => {
     const seen = new Set();
     const out = [];
-    for (const event of [...full, ...incremental]) {
-      const key = `${event.ts}|${event.kind}`;
+    for (const event of [...(full || []), ...(incremental || [])]) {
+      if (ip && event.ip !== ip) continue;
+      const key = `${event.ip}|${event.ts}|${event.kind}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(event);
@@ -95,6 +123,15 @@
 
   // 图表高频更新一律走 merge，保留 legend / dataZoom 状态并避免入场动画重播。
   const chartUpdate = { notMerge: false };
+  const chartAria = { enabled: true };
+  // 数据未变化则完全跳过 setOption，避免无意义 canvas 重绘与 tooltip 闪烁。
+  function chartUnchanged(chart, sig) {
+    const dom = chart.getDom();
+    if (!dom) return false;
+    if (dom.dataset.sig === sig) return true;
+    dom.dataset.sig = sig;
+    return false;
+  }
 
   function resizeCharts() {
     for (const chart of Object.values(charts)) {
@@ -147,7 +184,14 @@
     if (!charts.device) {
       charts.device = echarts.init($('chart-device'), null, { renderer: 'canvas' });
     }
-    charts.device.resize();
+    const dom = charts.device.getDom();
+    const w = dom?.clientWidth || 0;
+    const h = dom?.clientHeight || 0;
+    if (w > 0 && h > 0 && (charts.device._lastW !== w || charts.device._lastH !== h)) {
+      charts.device.resize();
+      charts.device._lastW = w;
+      charts.device._lastH = h;
+    }
   }
 
   function fmtDuration(ms) {
@@ -177,8 +221,20 @@
     return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
   }
 
+  // null / undefined / 非正数表示「未探测」，不得显示成 0.0 ms。
   function fmtLatency(ms) {
-    return Number.isFinite(Number(ms)) ? `${Number(ms).toFixed(1)} ms` : '--';
+    if (ms === null || ms === undefined || ms === '') return '--';
+    const n = Number(ms);
+    return Number.isFinite(n) && n > 0 ? `${n.toFixed(1)} ms` : '--';
+  }
+
+  // IPv4 四段补零后按数值序比较，IPv6 保持字符串序；避免 10 排在 9 前。
+  function ipSortKey(ip) {
+    const parts = String(ip || '').split('.');
+    if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+      return parts.map((p) => String(Number(p)).padStart(3, '0')).join('.');
+    }
+    return String(ip || '');
   }
 
   // 点阵四象图：在线率取「已知时间桶中在线的比例」；80% 为长期/偶发分界。
@@ -290,7 +346,9 @@
 
   function renderStatusChart(data) {
     const s = data.stats || {};
+    if (chartUnchanged(charts.status, `${s.online}|${s.offline}`)) return;
     charts.status.setOption({
+      aria: chartAria,
       animation: false,
       tooltip: { ...tooltipStyle, trigger: 'item', formatter: '{b}: {c} 台 ({d}%)' },
       legend: { bottom: 4, textStyle: { color: '#8c9ab4' }, itemWidth: 10, itemHeight: 10 },
@@ -312,7 +370,10 @@
       .sort((a, b) => num(b.total_online_ms) - num(a.total_online_ms))
       .slice(0, 10)
       .reverse();
+    const sig = top.map((d) => `${d.ip}:${d.total_online_ms}:${d.online ? 1 : 0}:${Math.round(num(d.availability) * 1000)}`).join(',');
+    if (chartUnchanged(charts.uptime, sig)) return;
     charts.uptime.setOption({
+      aria: chartAria,
       animation: false,
       grid: { left: 96, right: 56, top: 12, bottom: 22 },
       tooltip: { ...tooltipStyle, trigger: 'axis', axisPointer: { type: 'shadow' }, formatter: (items) => {
@@ -340,7 +401,10 @@
       num(count),
     ]);
     $('trend-range').textContent = `近 ${num(data.config?.trend_hours)} 小时`;
+    const sig = `${trend.from}|${trend.bucket_ms}|${data.config?.trend_hours}|${(trend.counts || []).join(',')}`;
+    if (chartUnchanged(charts.trend, sig)) return;
     charts.trend.setOption({
+      aria: chartAria,
       animation: false,
       grid: { left: 38, right: 18, top: 18, bottom: 26 },
       tooltip: { ...tooltipStyle, trigger: 'axis', formatter: (items) => {
@@ -416,7 +480,7 @@
     });
     const cmpVal = (d, key) => {
       switch (key) {
-        case 'ip': return d.ip;
+        case 'ip': return ipSortKey(d.ip);
         case 'mac': return d.mac || '';
         case 'hostname': return d.hostname || '';
         case 'status': return d.online ? 1 : 0;
@@ -530,6 +594,8 @@
     const tipIp = tip.hidden ? null : tip.dataset.ip;
     const tipDomain = tip.hidden ? null : tip.dataset.domain;
     const filter = $('grid-filter').value;
+    // 过滤下沉到容器属性，一次属性变更代替 4096 次类名变更与 opacity 过渡。
+    if (container.dataset.filter !== filter) container.dataset.filter = filter;
     const showLabels = $('grid-labels').checked;
     const configuredCols = Number($('grid-cols').value);
     const domains = currentDomain === 'all'
@@ -543,12 +609,17 @@
     if (!domains.length) {
       gridGroups.clear();
       gridCells.clear();
+      const configured = (rawSnapshot?.scan?.subnets || []).length > 0 || (data.domains || []).length > 0;
       container.replaceChildren(Object.assign(document.createElement('div'), {
         className: 'grid-empty',
-        textContent: '尚未配置扫描网段，不会自动展开本机网卡的所有 IP。请点击右上角「参数设置」填写 CIDR（如 192.168.1.0/24），保存后即开始扫描并显示实时状态网格。',
+        textContent: configured
+          ? `当前显示域「${currentDomain}」已不存在，请重新选择显示域。`
+          : '尚未配置扫描网段，不会自动展开本机网卡的所有 IP。请点击右上角「参数设置」填写 CIDR（如 192.168.1.0/24），保存后即开始扫描并显示实时状态网格。',
       }));
     } else {
-      const frag = document.createDocumentFragment();
+      // 复用已有 group 节点并按期望顺序原地插入；顺序未变时零 DOM 操作，
+      // 避免每次快照 detach→reattach 触发 4096 格整块布局与 :hover 闪烁。
+      let prev = null;
       const activeGroups = new Set();
       domains.forEach((domain) => {
         activeGroups.add(domain.name);
@@ -572,13 +643,19 @@
         }
         const { group, title, cells } = groupEntry;
         title.hidden = domains.length <= 1;
-        title.textContent = `${domain.name} · ${slots.length} 个槽位${domain.slots_truncated ? '（已截断）' : ''}`;
+        const nextTitle = `${domain.name} · ${slots.length} 个槽位${domain.slots_truncated ? '（已截断）' : ''}`;
+        if (title.textContent !== nextTitle) title.textContent = nextTitle;
         const cols = configuredCols > 0
           ? configuredCols
           : Math.max(8, Math.min(48, Math.ceil(Math.sqrt(slots.length))));
-        cells.style.setProperty('--cols', cols);
-        // 移动已有 group 节点（不重建 DOM），保持格子身份与悬浮状态。
-        frag.appendChild(group);
+        if (cells.dataset.cols !== String(cols)) {
+          cells.dataset.cols = String(cols);
+          cells.style.setProperty('--cols', cols);
+        }
+        if (group.previousElementSibling !== prev) {
+          container.insertBefore(group, prev ? prev.nextSibling : container.firstChild);
+        }
+        prev = group;
 
         slots.forEach((slot, i) => {
           const key = `${domain.name}\0${slot.ip}`;
@@ -589,12 +666,8 @@
           // 三个维度各自一条竖条，互不覆盖：状态 / 探测方式 / 近期活动。
           const activity = slot.recent_offline ? 'recent-offline'
             : slot.recent_mac_change ? 'recent-mac' : 'none';
-          const highlighted = filter === 'all'
-            || (filter === 'online' && slot.online)
-            || (filter === 'offline' && slot.discovered && !slot.online)
-            || (filter === 'discovered' && slot.discovered);
           const showLabel = showLabels && slot.discovered;
-          const sig = `${state}|${method}|${activity}|${highlighted}|${showLabel}`;
+          const sig = `${state}|${method}|${activity}|${showLabel}`;
           let entry = gridCells.get(key);
           if (!entry) {
             const cell = document.createElement('div');
@@ -613,7 +686,7 @@
           const { cell, barEls } = entry;
           if (entry.sig !== sig) {
             entry.sig = sig;
-            cell.className = `slot ${state} ${activity}${highlighted ? '' : ' filtered-out'}`;
+            cell.className = `slot ${state} ${activity}`;
             barEls[0].className = `bar bar-state ${state}`;
             barEls[1].className = `bar bar-method ${method}`;
             barEls[2].className = `bar bar-activity ${activity}`;
@@ -637,7 +710,6 @@
         });
         while (cells.children.length > slots.length) cells.lastChild.remove();
       });
-      container.replaceChildren(frag);
       for (const [name, entry] of gridGroups) {
         if (!activeGroups.has(name)) {
           entry.group.remove();
@@ -685,17 +757,23 @@
     renderGrid(snapshot);
     if (selectedIp && !$('detail-overlay').hidden) {
       const device = data.devices.find((d) => d.ip === selectedIp);
-      // 以完整 500 条详情历史为底，合并快照中的新事件，既不被 200 条降级覆盖也不冻结。
+      // 以完整 500 条详情历史为底，合并本设备快照增量，既不被 200 条降级覆盖也不冻结。
       if (device) {
-        const merged = mergeEvents(detailHistory.get(selectedIp) || [], data.recent_events || []);
+        const merged = mergeEvents(detailHistory.get(selectedIp) || [], data.recent_events, selectedIp);
         detailHistory.set(selectedIp, merged);
         renderDetail(device, merged);
+      } else {
+        // 设备已被清理或移出网段时关闭详情，避免展示过期数据。
+        closeOverlay('detail-overlay');
       }
     }
   }
 
-  // 同一帧内的多路推送（WS + 轮询 + 配置补拉）合并为一次渲染。
+  // 同一帧内的多路推送（WS + 轮询 + 配置补拉）合并为一次渲染，
+  // 且拒绝旧 generated_at 覆盖较新快照。
   function scheduleRender(data) {
+    if (!data || (latestRenderData?.generated_at && data.generated_at
+      && data.generated_at < latestRenderData.generated_at)) return;
     latestRenderData = data;
     if (renderQueued) return;
     renderQueued = true;
@@ -713,9 +791,11 @@
       const data = await response.json();
       // 丢弃乱序到达的旧响应，避免覆盖更新的数据
       if (seq !== snapshotSeq) return;
+      setFetchError('snapshot', null);
       scheduleRender(data);
     } catch (err) {
       console.error('获取快照失败:', err);
+      setFetchError('snapshot', '快照请求失败');
     }
   }
 
@@ -738,7 +818,11 @@
       if (socket !== ws) return; // 忽略已被新连接取代的旧连接推送
       try {
         const message = JSON.parse(event.data);
-        if (message.type === 'snapshot') scheduleRender(message.data);
+        if (message.type === 'snapshot') {
+          // 推进序号使在飞的旧 REST 快照失效，避免覆盖更新的 WS 推送。
+          snapshotSeq++;
+          scheduleRender(message.data);
+        }
       } catch (err) {
         console.error('解析推送消息失败:', err);
       }
@@ -792,15 +876,27 @@
     form.elements.history_retention_days.value = config.history_retention_days;
   }
 
-  function openConfig() {
-    if (snapshot) fillConfigForm(snapshot.config);
+  async function openConfig() {
+    // 首帧快照未就绪前不得打开空表单，否则提交空网段会静默停止监控。
+    if (!snapshot) await fetchSnapshot();
+    const submit = $('config-form').querySelector('[type="submit"]');
+    if (!snapshot) {
+      $('config-msg').style.color = 'var(--red)';
+      $('config-msg').textContent = '数据尚未就绪，请稍后重试';
+      submit.disabled = true;
+      return;
+    }
+    submit.disabled = false;
+    fillConfigForm(snapshot.config);
     const detected = rawSnapshot?.scan?.detected_subnets || [];
     $('detected-subnets').textContent = detected.length
       ? `本机网卡网段（仅供参考，不会自动启用）：${detected.join('、')}`
       : '未检测到本机网卡网段，请手动填写 CIDR。';
     $('config-msg').textContent = '';
     $('grid-tooltip').hidden = true;
+    if (!syncOverlayState()) lastFocused = document.activeElement;
     $('config-overlay').hidden = false;
+    syncOverlayState();
     $('config-form').elements.subnets.focus();
   }
 
@@ -890,10 +986,14 @@
       })
       .then((data) => {
         if (seq !== occupancySeq) return;
+        setFetchError('occupancy', null);
         occupancy = data;
         renderOccupancy();
       })
-      .catch((err) => console.error('获取占用图失败:', err))
+      .catch((err) => {
+        console.error('获取占用图失败:', err);
+        setFetchError('occupancy', '占用图请求失败');
+      })
       .finally(() => { if (seq === occupancySeq) $('occ-summary').classList.remove('loading'); });
   }
 
@@ -941,6 +1041,7 @@
       textStyle: { color: '#8c9ab4', fontSize: 13, fontWeight: 'normal' },
     };
     const base = {
+      aria: chartAria,
       animation: false,
       grid: { left: 78, right: 28, top: 22, bottom: 52 },
       title: titleOpt,
@@ -1008,25 +1109,33 @@
       })
       .then((data) => {
         if (seq !== accessSeq) return;
+        setFetchError('access', null);
         access = data;
-        renderAccess();
-        if (snapshot) {
+        const changed = renderAccess();
+        if (changed && snapshot) {
           renderTable(snapshot);
           renderGrid(snapshot);
           if (selectedIp && !$('detail-overlay').hidden) {
             const device = rawSnapshot?.devices.find((d) => d.ip === selectedIp);
-            const merged = mergeEvents(detailHistory.get(selectedIp) || [], snapshot.recent_events || []);
-            detailHistory.set(selectedIp, merged);
-            renderDetail(device, merged);
+            if (device) {
+              const merged = mergeEvents(detailHistory.get(selectedIp) || [], snapshot.recent_events, selectedIp);
+              detailHistory.set(selectedIp, merged);
+              renderDetail(device, merged);
+            } else {
+              closeOverlay('detail-overlay');
+            }
           }
         }
       })
-      .catch((err) => console.error('获取接入分类失败:', err))
+      .catch((err) => {
+        console.error('获取接入分类失败:', err);
+        setFetchError('access', '接入分类请求失败');
+      })
       .finally(() => { if (seq === accessSeq) $('access-list').classList.remove('loading'); });
   }
 
   function renderAccess() {
-    if (!access) return;
+    if (!access) return false;
     const th = access.thresholds || {};
     const unknown = Math.max(0, (access.by_mac ? Object.keys(access.by_mac).length : 0) - num(access.lan_count) - num(access.wifi_count));
     const items = Object.values(access.by_mac || {}).sort((a, b) => {
@@ -1036,7 +1145,7 @@
         || String(a.mac).localeCompare(String(b.mac));
     });
     const sig = JSON.stringify([access.window_label, access.thresholds, access.lan_count, access.wifi_count, items.map((i) => [i.mac, i.kind, i.online_events, i.reason])]);
-    if (sig === lastAccessSignature) return;
+    if (sig === lastAccessSignature) return false;
     lastAccessSignature = sig;
     $('access-summary').innerHTML = `
       <div><span>统计窗口</span><b>${esc(access.window_label || '最近 24 小时')}</b></div>
@@ -1071,6 +1180,7 @@
       `疑似 WiFi = 未达 LAN 阈值且上线 ≥ <code>${esc(num(th.wifi_min_online_events, 3))}</code> 次` +
       ` 或单次短于 <code>${esc(shortMin)}</code> 分钟的会话 ≥ <code>${esc(num(th.wifi_min_short_sessions, 3))}</code> 次；` +
       `其余为样本不足。可在「参数设置」调整窗口（30 分钟 / 1 小时 / 24 小时 / 7 天）与阈值。`;
+    return true;
   }
 
   function segmentsFor(device, events, now) {
@@ -1104,7 +1214,7 @@
       <div><span>当前状态</span><b class="${device.online ? 'green' : 'cyan'}" style="color:${device.online ? 'var(--green)' : 'var(--red)'}">${device.online ? '在线' : '离线'}</b></div>
       <div><span>累计在线</span><b>${esc(fmtDuration(device.total_online_ms))}</b></div>
       <div><span>可用率</span><b>${esc(pct(device.availability))}</b></div>
-      <div><span>上线次数 / 平均延迟</span><b>${esc(num(device.sessions))} / ${esc(fmtLatency(device.latency_ms))}</b></div>`;
+      <div><span>上线次数 / 最近延迟</span><b>${esc(num(device.sessions))} / ${esc(fmtLatency(device.latency_ms))}</b></div>`;
     const accessInfo = accessInfoForMac(device.mac);
     const extra = [
       device.method ? `探测方式：<b>${esc(({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[device.method] || device.method)}</b>` : null,
@@ -1123,7 +1233,7 @@
       extraEl.remove();
     }
     const historyBox = $('detail-history');
-    const historySig = history.map((event) => `${event.ts}|${event.kind}`).join(';');
+    const historySig = `${device.ip}|${history.map((event) => `${event.ts}|${event.kind}`).join(';')}`;
     if (historyBox.dataset.sig !== historySig) {
       const scroll = historyBox.scrollTop;
       historyBox.dataset.sig = historySig;
@@ -1138,7 +1248,10 @@
 
     const segments = segmentsFor(device, history, now);
     ensureDeviceChart();
-    charts.device.setOption({
+    const chartSig = `${device.ip}|${Math.floor(now / 60_000)}|${segments.map((s) => `${s[0]}:${s[1]}`).join(';')}`;
+    if (!chartUnchanged(charts.device, chartSig)) {
+      charts.device.setOption({
+      aria: chartAria,
       animation: false,
       grid: { left: 24, right: 18, top: 16, bottom: 28 },
       tooltip: { ...tooltipStyle, formatter: (p) => `${fmtDateTime(p.value[0])} → ${fmtDateTime(p.value[1])}<br/>持续 ${fmtDuration(p.value[1] - p.value[0])}` },
@@ -1157,6 +1270,7 @@
         },
       }],
     }, chartUpdate);
+    }
   }
 
   function renderUsage(rows) {
@@ -1183,9 +1297,12 @@
   async function openDetail(device) {
     selectedIp = device.ip;
     $('grid-tooltip').hidden = true;
+    if (!syncOverlayState()) lastFocused = document.activeElement;
     $('detail-overlay').hidden = false;
+    syncOverlayState();
+    $('detail-overlay').querySelector('.icon-btn')?.focus();
     ensureDeviceChart();
-    renderDetail(device, detailHistory.get(device.ip) || snapshot?.recent_events || []);
+    renderDetail(device, detailHistory.get(device.ip) || mergeEvents([], snapshot?.recent_events, device.ip));
     $('detail-usage').innerHTML = '<div class="empty">加载中…</div>';
     try {
       const [historyResponse, usageResponse] = await Promise.all([
@@ -1203,8 +1320,11 @@
         renderDetail(fresh, events);
       }
       if (usageResponse.ok) renderUsage(usage.usage || []);
+      setFetchError('detail', null);
     } catch (err) {
       console.error('获取历史或使用区间失败:', err);
+      $('detail-usage').innerHTML = '<div class="empty">加载失败，请关闭详情后重试</div>';
+      setFetchError('detail', '详情请求失败');
     }
   }
 
@@ -1230,6 +1350,8 @@
     });
     grid.addEventListener('mousemove', positionGridTooltip);
     grid.addEventListener('mouseleave', () => { $('grid-tooltip').hidden = true; });
+    // fixed tooltip 不随滚动移动，任何滚动立即隐藏，避免指向错误格子。
+    window.addEventListener('scroll', () => { $('grid-tooltip').hidden = true; }, true);
     grid.addEventListener('click', (event) => {
       const cell = event.target.closest('.slot');
       if (!cell?._slot?.discovered) return;
@@ -1245,16 +1367,22 @@
       button.setAttribute('aria-expanded', String(!expanded));
       if (!expanded && lastTableData) renderTable(lastTableData);
     });
-    // 表头点击排序（B5）
+    // 表头点击 / 键盘排序
+    const sortBy = (th) => {
+      const key = th.dataset.sort;
+      sortState = { key, dir: sortState.key === key ? -sortState.dir : 1 };
+      document.querySelectorAll('.table-wrap th[data-sort]').forEach((item) => {
+        item.removeAttribute('aria-sort');
+      });
+      th.setAttribute('aria-sort', sortState.dir > 0 ? 'ascending' : 'descending');
+      if (lastTableData) renderTable(lastTableData);
+    };
     document.querySelectorAll('.table-wrap th[data-sort]').forEach((th) => {
-      th.addEventListener('click', () => {
-        const key = th.dataset.sort;
-        sortState = { key, dir: sortState.key === key ? -sortState.dir : 1 };
-        document.querySelectorAll('.table-wrap th[data-sort]').forEach((item) => {
-          item.removeAttribute('aria-sort');
-        });
-        th.setAttribute('aria-sort', sortState.dir > 0 ? 'ascending' : 'descending');
-        if (lastTableData) renderTable(lastTableData);
+      th.addEventListener('click', () => sortBy(th));
+      th.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        sortBy(th);
       });
     });
     $('domain-select').addEventListener('change', (event) => {
@@ -1299,6 +1427,32 @@
       });
     });
     document.addEventListener('keydown', (event) => {
+      // 弹窗内 Tab 焦点陷阱，防止穿透到背景控件。
+      if (event.key === 'Tab') {
+        const overlay = ['detail-overlay', 'config-overlay']
+          .map((id) => $(id)).find((o) => !o.hidden)
+          || (!$('auth-overlay').hidden ? $('auth-overlay') : null);
+        if (overlay) {
+          const items = [...overlay.querySelectorAll(
+            'button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+          )].filter((el) => el.offsetParent !== null);
+          if (items.length) {
+            const first = items[0];
+            const last = items[items.length - 1];
+            if (event.shiftKey && document.activeElement === first) {
+              event.preventDefault();
+              last.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+              event.preventDefault();
+              first.focus();
+            } else if (!overlay.contains(document.activeElement)) {
+              event.preventDefault();
+              first.focus();
+            }
+          }
+        }
+        return;
+      }
       if (event.key !== 'Escape' || authRequired) return;
       // 只关闭最上层可见弹窗，不误伤正在编辑的配置抽屉或登录覆盖层。
       const topmost = ['detail-overlay', 'config-overlay'].find((id) => !$(id).hidden);
@@ -1315,8 +1469,7 @@
       if (selectedIp) detailHistory.delete(selectedIp);
       selectedIp = null;
     }
-    const trigger = id === 'config-overlay' ? $('btn-config') : null;
-    if (trigger) trigger.focus();
+    if (!syncOverlayState() && lastFocused?.isConnected) lastFocused.focus();
   }
 
   function showAuth(status) {
@@ -1337,7 +1490,10 @@
     $('config-msg').textContent = '';
     $('config-msg').classList.remove('error');
     detailHistory.clear();
+    fetchErrors.clear();
+    setFetchError('snapshot', null);
     $('auth-overlay').hidden = false;
+    syncOverlayState();
     $('auth-user').hidden = true;
     $('btn-logout').hidden = true;
     $('setup-panel').hidden = !status.needs_setup;
@@ -1361,6 +1517,7 @@
     $('auth-user').hidden = false;
     $('auth-user').textContent = username || '管理员';
     $('btn-logout').hidden = false;
+    syncOverlayState();
     if (!appStarted) {
       appStarted = true;
       initCharts();

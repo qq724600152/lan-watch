@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
   <title>LAN Watch · 局域网在线状态监控</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141b2e'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%232fe0a6'%3ELW%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
-  <script src="/echarts.min.js"></script>
+  <script src="/echarts.min.js" defer></script>
 </head>
 <body>
   <div class="app">
@@ -21,8 +23,9 @@
         <label class="domain-picker">显示域
           <select id="domain-select" class="domain-select"><option value="all">全部域</option></select>
         </label>
-        <div class="live-chip" id="live-chip"><span class="dot"></span><span id="live-text">连接中…</span></div>
+        <div class="live-chip" id="live-chip" aria-live="polite"><span class="dot"></span><span id="live-text">连接中…</span></div>
         <div class="meta-text">上次更新 <b id="last-update">--:--:--</b></div>
+        <span class="err-chip" id="fetch-error" role="status" hidden></span>
         <button class="btn" id="btn-scan">立即扫描</button>
         <button class="btn btn-primary" id="btn-config">参数设置</button>
         <span class="auth-user" id="auth-user" hidden></span>
@@ -99,7 +102,7 @@
         <div class="chart" id="chart-trend"></div>
       </div>
       <div class="card">
-        <div class="card-head"><h2>状态变更记录</h2><span class="hint">最近 200 条</span></div>
+        <div class="card-head"><h2>状态变更记录</h2><span class="hint">最近 80 条</span></div>
         <div class="event-feed" id="event-feed"><div class="empty">等待状态变更事件…</div></div>
       </div>
     </section>
@@ -157,8 +160,8 @@
       <div class="table-wrap" id="device-list-body" hidden>
         <table>
           <thead><tr>
-            <th data-sort="ip" title="点击按 IP 排序">IP 地址</th><th data-sort="mac" title="点击按 MAC 排序">MAC 地址</th><th data-sort="hostname" title="点击按主机名排序">主机名</th><th data-sort="status" title="点击按状态排序">状态</th>
-            <th data-sort="latency" title="点击按延迟排序">延迟</th><th data-sort="method" title="点击按探测方式排序">探测方式</th><th data-sort="uptime" title="点击按累计在线排序">累计在线</th><th data-sort="availability" title="点击按可用率排序">可用率</th><th data-sort="sessions" title="点击按上线次数排序">上线次数</th><th data-sort="last_seen" title="点击按最近探测排序">最近探测</th>
+            <th data-sort="ip" tabindex="0" aria-sort="ascending" title="点击或按 Enter 排序">IP 地址</th><th data-sort="mac" tabindex="0" title="点击或按 Enter 排序">MAC 地址</th><th data-sort="hostname" tabindex="0" title="点击或按 Enter 排序">主机名</th><th data-sort="status" tabindex="0" title="点击或按 Enter 排序">状态</th>
+            <th data-sort="latency" tabindex="0" title="点击或按 Enter 排序">延迟</th><th data-sort="method" tabindex="0" title="点击或按 Enter 排序">探测方式</th><th data-sort="uptime" tabindex="0" title="点击或按 Enter 排序">累计在线</th><th data-sort="availability" tabindex="0" title="点击或按 Enter 排序">可用率</th><th data-sort="sessions" tabindex="0" title="点击或按 Enter 排序">上线次数</th><th data-sort="last_seen" tabindex="0" title="点击或按 Enter 排序">最近探测</th>
           </tr></thead>
           <tbody id="device-tbody"></tbody>
         </table>
@@ -172,9 +175,9 @@
     </footer>
   </div>
 
-  <div class="overlay" id="config-overlay" hidden>
+  <div class="overlay" id="config-overlay" role="dialog" aria-modal="true" aria-labelledby="config-title" hidden>
     <div class="drawer">
-      <div class="drawer-head"><h2>监控参数</h2><button class="icon-btn" data-close="config-overlay">✕</button></div>
+      <div class="drawer-head"><h2 id="config-title">监控参数</h2><button class="icon-btn" data-close="config-overlay">✕</button></div>
       <p class="drawer-desc">修改后点击保存，新参数在下一轮扫描立即生效并写入 <code>config.toml</code>；修改「历史保留天数」会立即执行一次数据清理。首次使用请手动填写扫描网段。</p>
       <p class="drawer-desc" id="detected-subnets"></p>
       <form id="config-form">
@@ -238,7 +241,7 @@
     </div>
   </div>
 
-  <div class="overlay" id="detail-overlay" hidden>
+  <div class="overlay" id="detail-overlay" role="dialog" aria-modal="true" aria-labelledby="detail-title" hidden>
     <div class="modal">
       <div class="drawer-head">
         <div><h2 id="detail-title">IP 详情</h2><span class="hint" id="detail-sub"></span></div>
@@ -253,7 +256,7 @@
     </div>
   </div>
 
-  <div class="overlay" id="auth-overlay" hidden>
+  <div class="overlay" id="auth-overlay" role="dialog" aria-modal="true" aria-label="登录与初始化" hidden>
     <div class="auth-card">
       <div class="auth-brand"><div class="brand-mark">LW</div><div><h1>LAN Watch</h1><p>局域网 IP 在线状态统计与趋势分析</p></div></div>
       <div id="setup-panel" hidden>
@@ -269,7 +272,7 @@
           <label>确认密码
             <input type="password" id="setup-pass2" name="password2" minlength="8" maxlength="256" required autocomplete="new-password" placeholder="再次输入密码">
           </label>
-          <p class="form-msg" id="setup-error"></p>
+          <p class="form-msg" id="setup-error" role="alert"></p>
           <button type="submit" class="btn btn-primary auth-submit">创建账号并进入</button>
         </form>
       </div>
@@ -283,7 +286,7 @@
           <label>密码
             <input type="password" id="login-pass" name="password" required autocomplete="current-password" placeholder="请输入密码">
           </label>
-          <p class="form-msg" id="login-error"></p>
+          <p class="form-msg" id="login-error" role="alert"></p>
           <button type="submit" class="btn btn-primary auth-submit">登录</button>
         </form>
       </div>
@@ -291,7 +294,8 @@
   </div>
 
   <div class="grid-tooltip" id="grid-tooltip" hidden></div>
+  <noscript><div class="noscript">LAN Watch 需要启用 JavaScript 才能显示实时状态与图表。</div></noscript>
 
-  <script src="/app.js"></script>
+  <script src="/app.js" defer></script>
 </body>
 </html>
