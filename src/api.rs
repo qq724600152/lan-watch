@@ -115,6 +115,9 @@ pub fn router(state: AppState) -> Router {
         .route("/app.js", get(app_js))
         .route("/style.css", get(style_css))
         .route("/echarts.min.js", get(echarts_js))
+        .route("/wall", get(wall_html))
+        .route("/wall.js", get(wall_js))
+        .route("/wall.css", get(wall_css))
         .merge(guarded)
         .layer(from_fn(security_headers))
         .with_state(state)
@@ -303,6 +306,25 @@ async fn echarts_js() -> Response {
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         include_str!("../web/echarts.min.js"),
+    )
+        .into_response()
+}
+
+async fn wall_html() -> Response {
+    html(include_str!("../web/wall.html"))
+}
+
+async fn wall_js() -> Response {
+    js(include_str!("../web/wall.js"))
+}
+
+async fn wall_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../web/wall.css"),
     )
         .into_response()
 }

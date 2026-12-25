@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>LAN Watch · IP 波动时间轴大屏</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141b2e'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%232fe0a6'%3ELW%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/wall.css">
+</head>
+<body>
+  <div class="wall">
+    <header class="wall-head">
+      <div class="brand">
+        <div class="brand-mark">LW</div>
+        <div>
+          <h1>IP 波动时间轴 · 上屏视图</h1>
+          <p id="wall-sub">全部域 · 最近 24 小时 · 30 分钟桶</p>
+        </div>
+      </div>
+      <div class="head-actions">
+        <label class="ctl">显示域 <select id="wall-domain"><option value="all">全部域</option></select></label>
+        <span class="live-chip" id="wall-live" aria-live="polite"><span class="dot"></span><span id="wall-live-text">加载中…</span></span>
+        <button class="btn" id="wall-follow" title="游标锁定最新桶并每 30 秒自动刷新">跟随当前</button>
+        <button class="btn" id="wall-fullscreen" title="浏览器全屏（F）">全屏</button>
+        <a class="btn" href="/">← 返回看板</a>
+      </div>
+    </header>
+
+    <section class="kpis" id="wall-kpis">
+      <div class="kpi"><span>游标时刻</span><b id="k-cursor">--:--</b><small id="k-window"></small></div>
+      <div class="kpi"><span>该时刻在线</span><b class="green" id="k-online">--</b><small id="k-total">共 -- 台</small></div>
+      <div class="kpi"><span>该时刻离线</span><b class="red" id="k-offline">--</b><small id="k-rate">可用率 --</small></div>
+      <div class="kpi"><span>本桶上线 / 下线</span><b id="k-changes">-- / --</b><small id="k-cum">区间累计 ↑-- ↓--</small></div>
+      <div class="kpi"><span>有波动 IP</span><b class="amber" id="k-volatile">--</b><small id="k-stable">稳定 -- 台</small></div>
+    </section>
+
+    <section class="toolbar">
+      <div class="group">
+        <span class="label">时间范围</span>
+        <div class="chips" id="range-chips">
+          <button data-minutes="30">30 分钟</button>
+          <button data-minutes="60">1 小时</button>
+          <button data-minutes="360">6 小时</button>
+          <button data-minutes="1440" class="active">24 小时</button>
+          <button data-minutes="10080">7 天</button>
+        </div>
+      </div>
+      <div class="group">
+        <span class="label">桶粒度</span>
+        <div class="chips" id="bucket-chips">
+          <button data-bucket="300">5 分钟</button>
+          <button data-bucket="900">15 分钟</button>
+          <button data-bucket="1800" class="active">30 分钟</button>
+          <button data-bucket="3600">1 小时</button>
+        </div>
+      </div>
+      <div class="group">
+        <span class="label">排序</span>
+        <select id="wall-sort">
+          <option value="volatile">波动最多优先</option>
+          <option value="rate">在线率升序</option>
+          <option value="ip">IP 顺序</option>
+        </select>
+      </div>
+      <div class="group toggles">
+        <label class="inline-check"><input type="checkbox" id="fold-stable" checked> 折叠稳定 IP</label>
+        <label class="inline-check"><input type="checkbox" id="fold-domain" checked> 按域折叠</label>
+      </div>
+      <button class="btn" id="wall-refresh">刷新</button>
+    </section>
+
+    <section class="matrix-card">
+      <div class="matrix-legend">
+        <span><i class="lg on"></i>在线</span>
+        <span><i class="lg off"></i>离线</span>
+        <span><i class="lg unknown"></i>未采集</span>
+        <span><i class="lg cursor"></i>时间游标</span>
+        <span class="hint" id="matrix-hint">滚动/拖动时间轴查看历史，点击格子定格</span>
+        <span class="right-hint" id="expanded-hint"></span>
+      </div>
+      <div class="matrix-wrap" id="matrix-wrap">
+        <canvas id="matrix-canvas"></canvas>
+        <div class="matrix-scroll" id="matrix-scroll"><div class="matrix-thumb" id="matrix-thumb"></div></div>
+        <div class="wall-tooltip" id="wall-tooltip" hidden></div>
+      </div>
+    </section>
+
+    <section class="timeline-card">
+      <div class="timeline-top">
+        <div class="play-controls">
+          <button class="btn" id="btn-prev-change" title="跳到上一个状态变化桶">◀ 上一波动</button>
+          <button class="btn btn-primary" id="btn-play">▶ 播放</button>
+          <button class="btn" id="btn-next-change" title="跳到下一个状态变化桶">下一波动 ▶</button>
+          <select id="play-speed" title="播放倍速">
+            <option value="1000">×1</option>
+            <option value="250" selected>×4</option>
+            <option value="80">×16</option>
+          </select>
+        </div>
+        <div class="trend-meta">
+          <span>在线数趋势（游标 <b id="t-cursor-label">--</b>）</span>
+          <span id="t-change-summary"></span>
+        </div>
+      </div>
+      <canvas id="trend-canvas" class="trend-canvas"></canvas>
+      <input type="range" id="time-slider" min="0" max="0" value="0" aria-label="历史时间轴">
+      <div class="axis-labels"><span id="axis-from">--</span><span id="axis-mid">--</span><span id="axis-to">--</span></div>
+    </section>
+
+    <div class="auth-wall" id="auth-wall" hidden>
+      <div class="auth-box">
+        <h2>需要登录</h2>
+        <p>大屏视图使用同一管理员会话，请先回到看板登录后再打开本页。</p>
+        <a class="btn btn-primary" href="/">前往登录</a>
+      </div>
+    </div>
+    <noscript><div class="noscript">LAN Watch 大屏需要启用 JavaScript。</div></noscript>
+  </div>
+
+  <script src="/wall.js" defer></script>
+</body>
+</html>
