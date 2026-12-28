@@ -209,17 +209,19 @@
       const quiet = onlyChange && !justOn && !justOff && !diffUp && !diffDown;
       // 有备注时优先显示名字备注，不再显示 MAC；格子主体突出变化标记与备注。
       const host = entry.slot.note || entry.slot.hostname || entry.slot.mac || '';
+      const mismatch = entry.slot.binding_warning || '';
       const sig = [state, justOn, justOff, diffUp, diffDown, macChanged, recentOff,
-        showChange ? when : '', host, quiet].join('|');
+        showChange ? when : '', host, quiet, mismatch].join('|');
       if (entry.sig !== sig) {
         entry.sig = sig;
         const el = entry.el;
-        el.className = `wall-slot ${state}${quiet ? ' quiet' : ''}${diffUp ? ' diff-up' : ''}${diffDown ? ' diff-down' : ''}${entry.slot.note ? ' has-note' : ''}`;
+        el.className = `wall-slot ${state}${quiet ? ' quiet' : ''}${diffUp ? ' diff-up' : ''}${diffDown ? ' diff-down' : ''}${entry.slot.note ? ' has-note' : ''}${mismatch ? ' binding-mismatch' : ''}`;
         el.querySelector('.host').textContent = host;
         el.querySelector('.when').textContent = showChange ? (when ? `变动 ${when}` : '') : '';
         const flags = [];
         if (justOn) flags.push('<span class="flag on">↑上线</span>');
         if (justOff) flags.push('<span class="flag off">↓掉线</span>');
+        if (mismatch) flags.push('<span class="flag mismatch">绑定不符</span>');
         if (macChanged) flags.push('<span class="flag mac">MAC变</span>');
         if (recentOff && !justOff) flags.push('<span class="flag recent-off">刚离线</span>');
         if (!justOn && !justOff && diffUp) flags.push('<span class="flag diff-up">较基准↑</span>');
@@ -591,6 +593,8 @@
     let html = `<h4 class="mono">${esc(entry.ip)} <span style="color:var(--muted);font-size:11px">${esc(entry.domain)}</span></h4>` +
       `<div class="row"><span>当前时间片状态</span><b>${state}（${esc(fmtFull(occupancy?.buckets?.[cursor]))}）</b></div>` +
       `<div class="row"><span>最近变动时间</span><b>${esc(changeAt)}</b></div>` +
+      (entry.slot.binding_warning
+        ? `<div class="row"><span>绑定提示</span><b class="binding-flag">⚠ ${esc(entry.slot.binding_warning)}</b></div>` : '') +
       `<div class="row"><span>区间波动次数 / 在线率</span><b>${rowChangeInfo(entry.ip, cells, (occupancy?.buckets?.length || 1) - 1).changes} 次 / ${occupancyRate(row).toFixed(1)}%</b></div>` +
       (entry.slot.note
         ? `<div class="row"><span>备注</span><b style="color:var(--cyan)">${esc(entry.slot.note)}</b></div>`
@@ -721,6 +725,10 @@
       if (e.key === 'ArrowLeft') setCursor(cursor - 1);
       if (e.key === ' ') { e.preventDefault(); playing ? stopPlay() : startPlay(); }
     });
+    $('wall-groups').addEventListener('click', (e) => {
+      const cell = e.target.closest('.wall-slot');
+      if (cell?.dataset.ip) window.LabelsUI?.open(cell.dataset.ip);
+    });
     $('wall-groups').addEventListener('mouseover', (e) => {
       const cell = e.target.closest('.wall-slot');
       if (!cell) return;
@@ -765,6 +773,7 @@
       showAuth();
       return;
     }
+    if (window.LabelsUI) window.LabelsUI.init(() => fetchAll());
     setFollow(true);
     startRefresh();
     await Promise.all([fetchSnapshot(), fetchData()]);

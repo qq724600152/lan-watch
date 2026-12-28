@@ -7,7 +7,9 @@
   <title>LAN Watch · 局域网在线状态监控</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141b2e'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%232fe0a6'%3ELW%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/labels.css">
   <script src="/echarts.min.js" defer></script>
+  <script src="/labels.js" defer></script>
 </head>
 <body>
   <div class="app">
@@ -28,6 +30,7 @@
         <span class="err-chip" id="fetch-error" role="status" hidden></span>
         <a class="btn" href="/wall" title="打开 IP 波动时间轴大屏">波动大屏</a>
         <button class="btn" id="btn-scan">立即扫描</button>
+        <button class="btn" id="btn-labels" title="配置 IP / MAC / 备注（名字）">IP 备注</button>
         <button class="btn btn-primary" id="btn-config">参数设置</button>
         <span class="auth-user" id="auth-user" hidden></span>
         <button class="btn" id="btn-logout" hidden>退出登录</button>
@@ -46,7 +49,7 @@
       <div class="card-head grid-head">
         <div>
           <h2>IP 网格总览 · 实时状态</h2>
-          <span class="hint">每格 = 网段内一个 IP，三条竖条独立显示：① 状态 绿=在线 / 红=离线 / 灰=未发现　② 方式 青绿=ICMP / 蓝=TCP / 紫=主动ARP　③ 近期 橙=刚离线 30 分钟内 / 白=48 小时内 MAC/设备变化；悬浮看详情，点击看历史</span>
+          <span class="hint">每格 = 网段内一个 IP，三条竖条独立显示：① 状态 绿=在线 / 红=离线 / 灰=未发现　② 方式 青绿=ICMP / 蓝=TCP / 紫=主动ARP　③ 近期 橙=刚离线 30 分钟内 / 白=48 小时内 MAC/设备变化；④ 橙红闪烁=IP/MAC 绑定不符；悬浮看详情，点击看历史（可开启「点击格子编辑备注」）</span>
         </div>
         <div class="filters">
           <select id="grid-cols" title="每行格子数">
@@ -62,6 +65,7 @@
             <option value="discovered">高亮已发现</option>
           </select>
           <label class="inline-check"><input type="checkbox" id="grid-labels" checked> 显示 IP 末位</label>
+          <label class="inline-check" title="开启后点击格子直接打开 IP / MAC / 备注编辑"><input type="checkbox" id="grid-quick-edit"> 点击格子编辑备注</label>
         </div>
       </div>
       <div class="grid-meta" id="grid-meta"></div>
@@ -161,7 +165,7 @@
       <div class="table-wrap" id="device-list-body" hidden>
         <table>
           <thead><tr>
-            <th data-sort="ip" tabindex="0" aria-sort="ascending" title="点击或按 Enter 排序">IP 地址</th><th data-sort="mac" tabindex="0" title="点击或按 Enter 排序">MAC 地址</th><th data-sort="hostname" tabindex="0" title="点击或按 Enter 排序">主机名</th><th data-sort="status" tabindex="0" title="点击或按 Enter 排序">状态</th>
+            <th data-sort="ip" tabindex="0" aria-sort="ascending" title="点击或按 Enter 排序">IP 地址</th><th data-sort="mac" tabindex="0" title="点击或按 Enter 排序">MAC 地址</th><th data-sort="note" tabindex="0" title="点击或按 Enter 排序">备注 / 绑定</th><th data-sort="hostname" tabindex="0" title="点击或按 Enter 排序">主机名</th><th data-sort="status" tabindex="0" title="点击或按 Enter 排序">状态</th>
             <th data-sort="latency" tabindex="0" title="点击或按 Enter 排序">延迟</th><th data-sort="method" tabindex="0" title="点击或按 Enter 排序">探测方式</th><th data-sort="uptime" tabindex="0" title="点击或按 Enter 排序">累计在线</th><th data-sort="availability" tabindex="0" title="点击或按 Enter 排序">可用率</th><th data-sort="sessions" tabindex="0" title="点击或按 Enter 排序">上线次数</th><th data-sort="last_seen" tabindex="0" title="点击或按 Enter 排序">最近探测</th>
           </tr></thead>
           <tbody id="device-tbody"></tbody>
@@ -230,19 +234,6 @@
           <label>趋势时长（小时）<input type="number" name="trend_hours" min="1" max="720"></label>
         </div>
         <label>历史保留天数<input type="number" name="history_retention_days" min="1" max="3650"></label>
-        <h3 class="drawer-section">IP / MAC / 备注（名字）</h3>
-        <p class="drawer-desc">为网段内 IP 配置静态 MAC 与备注；有备注时主看板与大屏优先显示备注，不再显示 MAC。</p>
-        <div id="label-editor" class="label-editor">
-          <div class="form-row">
-            <label>IP<input type="text" id="label-ip" placeholder="192.168.1.10"></label>
-            <label>MAC（可选）<input type="text" id="label-mac" placeholder="AA:BB:CC:DD:EE:FF"></label>
-          </div>
-          <div class="form-row">
-            <label>备注 / 名字<input type="text" id="label-note" placeholder="前台电脑" maxlength="64"></label>
-            <button type="button" class="btn" id="btn-label-save">添加 / 更新</button>
-          </div>
-          <div id="label-list" class="label-list"></div>
-        </div>
         <div class="threshold-note">
           <b>阈值时间基准：</b>单次探测超时 / 看门狗巡检（秒、毫秒）为实时值；<code>offline_threshold</code> 与 <code>arp_refresh_every</code> 按「扫描轮次」；网格近期橙条按「刚离线 30 分钟内」、白条按「48 小时内 MAC 变化」；坐席占用图 80% 分界与趋势图按各自所选时段；LAN/WiFi 阈值按上方所选滚动窗口（默认最近 24 小时）；数据保留按天（默认 90 天）。
         </div>
@@ -259,8 +250,12 @@
     <div class="modal">
       <div class="drawer-head">
         <div><h2 id="detail-title">IP 详情</h2><span class="hint" id="detail-sub"></span></div>
-        <button class="icon-btn" data-close="detail-overlay">✕</button>
+        <div class="detail-actions">
+          <button type="button" class="btn btn-primary" id="btn-detail-label">编辑备注 / 绑定</button>
+          <button class="icon-btn" data-close="detail-overlay">✕</button>
+        </div>
       </div>
+      <div class="binding-warning" id="detail-binding-warning" hidden></div>
       <div class="detail-stats" id="detail-stats"></div>
       <div class="detail-chart" id="chart-device"></div>
       <h3>MAC / 使用时间区间</h3>

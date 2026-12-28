@@ -465,7 +465,11 @@
   function tableCellHtml(d, key) {
     switch (key) {
       case 'ip': return esc(d.ip);
-      case 'mac': return `${esc(d.mac || '--')} ${accessBadgeHtml(d.mac)}`;
+      case 'mac': return `${esc(d.mac || '--')} ${accessBadgeHtml(d.mac)}` +
+        (d.binding_warning && d.observed_mac ? `<div class="label-mac">实际 ${esc(d.observed_mac)}</div>` : '');
+      case 'note': return d.note
+        ? `<b class="label-name">${esc(d.note)}</b>${d.binding_warning ? '<span class="binding-flag">⚠ 绑定不符</span>' : ''}`
+        : (d.binding_warning ? '<span class="binding-flag">⚠ 绑定不符</span>' : '--');
       case 'hostname': return esc(d.hostname || '--');
       case 'status': return `<span class="status ${d.online ? 'on' : 'off'}">${d.online ? '在线' : '离线'}</span>`;
       case 'latency': return esc(fmtLatency(d.latency_ms));
@@ -493,12 +497,13 @@
     const rows = devices.filter((device) => {
       if (status !== 'all' && (status === 'online') !== device.online) return false;
       if (!keyword) return true;
-      return [device.ip, device.mac, device.hostname].some((v) => String(v || '').toLowerCase().includes(keyword));
+      return [device.ip, device.mac, device.hostname, device.note].some((v) => String(v || '').toLowerCase().includes(keyword));
     });
     const cmpVal = (d, key) => {
       switch (key) {
         case 'ip': return ipSortKey(d.ip);
         case 'mac': return d.mac || '';
+        case 'note': return d.note || '';
         case 'hostname': return d.hostname || '';
         case 'status': return d.online ? 1 : 0;
         case 'latency': return num(d.latency_ms, -1);
@@ -521,13 +526,13 @@
     lastTableData = data;
     if (body.hidden) return;
     const tbody = $('device-tbody');
-    const keys = ['ip', 'mac', 'hostname', 'status', 'latency', 'method', 'uptime', 'availability', 'sessions', 'last_seen'];
+    const keys = ['ip', 'mac', 'note', 'hostname', 'status', 'latency', 'method', 'uptime', 'availability', 'sessions', 'last_seen'];
     if (!rows.length) {
       tableRows.clear();
       tbody.replaceChildren();
       const empty = document.createElement('tr');
       empty.dataset.empty = '1';
-      empty.innerHTML = '<td colspan="10" style="text-align:center;color:var(--muted);padding:30px">没有匹配的设备</td>';
+      empty.innerHTML = '<td colspan="11" style="text-align:center;color:var(--muted);padding:30px">没有匹配的设备</td>';
       tbody.appendChild(empty);
       return;
     }
@@ -580,6 +585,7 @@
     return `
       <h4>${esc(slot.ip)} <span style="color:${color}">${status}</span></h4>
       <div class="row"><span>所属域</span><b>${esc(domain.name)}</b></div>
+      ${slot.binding_warning ? `<div class="row"><span>绑定提示</span><b class="binding-flag">⚠ ${esc(slot.binding_warning)}</b></div>` : ''}
       <div class="row"><span>近期标记</span><b>${activity}</b></div>
       <div class="row"><span>主机名</span><b>${esc(slot.hostname || '--')}</b></div>
       ${slot.note
@@ -688,7 +694,7 @@
           const activity = slot.recent_offline ? 'recent-offline'
             : slot.recent_mac_change ? 'recent-mac' : 'none';
           const showLabel = showLabels && slot.discovered;
-          const sig = `${state}|${method}|${activity}|${showLabel}`;
+          const sig = `${state}|${method}|${activity}|${showLabel}|${slot.binding_warning || ''}`;
           let entry = gridCells.get(key);
           if (!entry) {
             const cell = document.createElement('div');
@@ -707,7 +713,7 @@
           const { cell, barEls } = entry;
           if (entry.sig !== sig) {
             entry.sig = sig;
-            cell.className = `slot ${state} ${activity}`;
+            cell.className = `slot ${state} ${activity}${slot.binding_warning ? ' binding-mismatch' : ''}`;
             barEls[0].className = `bar bar-state ${state}`;
             barEls[1].className = `bar bar-method ${method}`;
             barEls[2].className = `bar bar-activity ${activity}`;
@@ -916,7 +922,6 @@
       : '未检测到本机网卡网段，请手动填写 CIDR。';
     $('config-msg').textContent = '';
     $('grid-tooltip').hidden = true;
-    loadLabels();
     if (!syncOverlayState()) lastFocused = document.activeElement;
     $('config-overlay').hidden = false;
     syncOverlayState();
@@ -981,63 +986,6 @@
       $('config-msg').style.color = 'var(--red)';
       $('config-msg').textContent = err.message;
     }
-  }
-
-  let ipLabels = [];
-  function renderLabelList() {
-    const box = $('label-list');
-    if (!box) return;
-    if (!ipLabels.length) {
-      box.innerHTML = '<div class="label-empty">尚未配置 IP 备注，可在上方添加。</div>';
-      return;
-    }
-    box.innerHTML = ipLabels.map((item) => `
-      <div class="label-item">
-        <span><b class="mono">${esc(item.ip)}</b>
-          ${item.note ? `<b class="label-name">${esc(item.note)}</b>` : ''}
-          ${item.mac ? `<span class="label-mac">${esc(item.mac)}</span>` : ''}
-        </span>
-        <button type="button" class="btn" data-del-ip="${esc(item.ip)}">删除</button>
-      </div>`).join('');
-  }
-  async function loadLabels() {
-    try {
-      const res = await fetch('/api/labels', { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = await res.json();
-      ipLabels = data.items || [];
-      renderLabelList();
-    } catch (err) { console.error('读取 IP 备注失败:', err); }
-  }
-  async function saveLabel(event) {
-    event.preventDefault();
-    const ip = $('label-ip').value.trim();
-    const mac = $('label-mac').value.trim();
-    const note = $('label-note').value.trim();
-    try {
-      const res = await fetch('/api/labels', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ip, mac, note }),
-      });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.error || '保存失败');
-      $('label-ip').value = '';
-      $('label-mac').value = '';
-      $('label-note').value = '';
-      await loadLabels();
-      showToast(result.message);
-      await fetchSnapshot();
-    } catch (err) { showToast(err.message); }
-  }
-  async function deleteLabel(ip) {
-    try {
-      const res = await fetch(`/api/labels/${encodeURIComponent(ip)}`, { method: 'DELETE' });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.error || '删除失败');
-      await loadLabels();
-      showToast(result.message);
-      await fetchSnapshot();
-    } catch (err) { showToast(err.message); }
   }
 
   async function triggerScan() {
@@ -1384,6 +1332,11 @@
     if (!syncOverlayState()) lastFocused = document.activeElement;
     $('detail-overlay').hidden = false;
     syncOverlayState();
+    const warn = $('detail-binding-warning');
+    if (warn) {
+      warn.hidden = !device.binding_warning;
+      warn.textContent = device.binding_warning || '';
+    }
     $('detail-overlay').querySelector('.icon-btn')?.focus();
     ensureDeviceChart();
     renderDetail(device, detailHistory.get(device.ip) || mergeEvents([], snapshot?.recent_events, device.ip));
@@ -1438,9 +1391,18 @@
     window.addEventListener('scroll', () => { $('grid-tooltip').hidden = true; }, true);
     grid.addEventListener('click', (event) => {
       const cell = event.target.closest('.slot');
-      if (!cell?._slot?.discovered) return;
+      if (!cell?._slot) return;
+      // 开启「点击格子编辑备注」或 Alt+点击时，直接打开该 IP 的备注/绑定快速编辑。
+      if ($('grid-quick-edit').checked || event.altKey) {
+        window.LabelsUI?.open(cell._slot.ip);
+        return;
+      }
+      if (!cell._slot.discovered) return;
       const device = snapshot?.devices.find((d) => d.ip === cell._slot.ip);
       if (device) openDetail(device);
+    });
+    $('btn-detail-label').addEventListener('click', () => {
+      if (selectedIp) window.LabelsUI?.open(selectedIp);
     });
     $('btn-device-list').addEventListener('click', () => {
       const body = $('device-list-body');
@@ -1504,20 +1466,20 @@
     });
     // 参数表单任意修改即标记未保存，关闭抽屉（✕ / 取消 / 遮罩 / Esc）时须二次确认，
     // 避免误点或误按 Esc 丢失编辑内容。
-    const markDirty = (event) => {
-      // IP 备注编辑独立保存，不属于监控参数变更，不触发未保存确认。
-      if (configDirty || event.target.closest('#label-editor')) return;
+    const markDirty = () => {
+      if (configDirty) return;
       setConfigDirty(true);
       $('config-msg').style.color = 'var(--amber)';
       $('config-msg').textContent = '有未保存的修改，关闭前将提示确认；请点击「保存并关闭」生效。';
     };
     $('config-form').addEventListener('input', markDirty);
     $('config-form').addEventListener('change', markDirty);
-    $('btn-label-save').addEventListener('click', saveLabel);
-    $('label-list').addEventListener('click', (event) => {
-      const btn = event.target.closest('button[data-del-ip]');
-      if (btn) deleteLabel(btn.dataset.delIp);
-    });
+    if (window.LabelsUI) {
+      window.LabelsUI.init(() => {
+        fetchSnapshot();
+        fetchAccess();
+      });
+    }
     document.querySelectorAll('[data-close]').forEach((button) => {
       button.addEventListener('click', () => closeOverlay(button.dataset.close));
     });
@@ -1529,8 +1491,8 @@
     document.addEventListener('keydown', (event) => {
       // 弹窗内 Tab 焦点陷阱，防止穿透到背景控件。
       if (event.key === 'Tab') {
-        const overlay = ['detail-overlay', 'config-overlay']
-          .map((id) => $(id)).find((o) => !o.hidden)
+        const overlay = ['labels-overlay', 'detail-overlay', 'config-overlay']
+          .map((id) => $(id)).find((o) => o && !o.hidden)
           || (!$('auth-overlay').hidden ? $('auth-overlay') : null);
         if (overlay) {
           const items = [...overlay.querySelectorAll(

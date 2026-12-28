@@ -1,0 +1,36 @@
+/* IP / MAC / 备注（名字）独立管理抽屉：主看板与大屏共享 */
+#labels-overlay { position: fixed; inset: 0; background: rgba(4,8,18,.82); display: flex; z-index: 220; }
+#labels-overlay[hidden] { display: none; }
+#labels-overlay .drawer {
+  margin-left: auto; height: 100%; width: min(460px, 100%); background: var(--panel, #10182b);
+  border-left: 1px solid var(--line, #2a3752); padding: 24px; overflow-y: auto; box-sizing: border-box;
+}
+#labels-overlay .drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
+#labels-overlay .drawer-head h2 { margin: 0; font-size: 17px; display: flex; align-items: center; gap: 8px; }
+#labels-overlay .dirty-badge { font-size: 11px; font-weight: 600; color: var(--amber, #ff9f43); border: 1px solid rgba(255,159,67,.5); background: rgba(255,159,67,.12); border-radius: 999px; padding: 2px 8px; }
+#labels-overlay .dirty-badge[hidden] { display: none; }
+#labels-overlay .drawer-desc { color: var(--muted, #8c9ab4); font-size: 12px; line-height: 1.6; margin: 0 0 18px; }
+#labels-overlay .drawer form { display: flex; flex-direction: column; gap: 13px; }
+#labels-overlay .drawer label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #c3cee0; }
+#labels-overlay .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+#labels-overlay input[type="text"] {
+  background: #0d1424; border: 1px solid var(--line, #2a3752); color: var(--text, #eef4ff);
+  border-radius: 7px; padding: 8px 10px; font: inherit; box-sizing: border-box;
+}
+#labels-overlay input[type="text"]:focus { outline: none; border-color: var(--cyan, #40c9ff); }
+#labels-overlay .btn { cursor: pointer; align-self: end; }
+#labels-overlay .label-list { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; max-height: 48vh; overflow: auto; }
+#labels-overlay .label-item {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; font-size: 12px;
+  padding: 9px 10px; background: #131c31; border: 1px solid var(--line, #2a3752); border-radius: 8px;
+}
+#labels-overlay .label-item.mismatch { border-color: rgba(255,107,122,.75); background: rgba(255,107,122,.08); }
+#labels-overlay .label-info { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+#labels-overlay .label-item .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--cyan, #40c9ff); }
+#labels-overlay .label-item .label-name { color: var(--text, #eef4ff); font-weight: 650; margin-left: 6px; }
+#labels-overlay .label-item .label-mac { color: var(--muted, #8c9ab4); font-size: 11px; }
+#labels-overlay .label-warning { color: #ff8b99; font-size: 11px; line-height: 1.5; }
+#labels-overlay .label-actions { display: flex; gap: 6px; flex-shrink: 0; }
+#labels-overlay .label-actions button { padding: 3px 9px; font-size: 11px; }
+#labels-overlay .label-empty { color: var(--muted, #8c9ab4); font-size: 12px; }
+#labels-overlay .form-msg { min-height: 18px; font-size: 12px; margin-top: 10px; }

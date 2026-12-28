@@ -7,6 +7,7 @@
   <title>LAN Watch · IP 占用变化上屏大屏</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23141b2e'/%3E%3Ctext x='16' y='21' font-size='13' font-family='sans-serif' font-weight='700' text-anchor='middle' fill='%232fe0a6'%3ELW%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/wall.css">
+  <link rel="stylesheet" href="/labels.css">
 </head>
 <body>
   <div class="wall">
@@ -21,6 +22,7 @@
       <div class="head-actions">
         <label class="ctl">显示域 <select id="wall-domain"><option value="all">全部域</option></select></label>
         <span class="live-chip" id="wall-live" aria-live="polite"><span class="dot"></span><span id="wall-live-text">加载中…</span></span>
+        <button class="btn" id="btn-labels" title="配置 IP / MAC / 备注（名字）">IP 备注</button>
         <button class="btn" id="wall-follow" title="游标锁定最新时间片并每 30 秒自动刷新">跟随当前</button>
         <button class="btn" id="wall-fullscreen" title="浏览器全屏（F）">全屏</button>
         <a class="btn" href="/">← 返回看板</a>
@@ -101,6 +103,7 @@
         <span><i class="lg flash-on"></i>本片上线（闪烁）</span>
         <span><i class="lg flash-off"></i>本片掉线（闪烁）</span>
         <span><i class="lg mac"></i>MAC 变化</span>
+        <span><i class="lg binding"></i>绑定不符（闪烁）</span>
         <span><i class="lg diff"></i>相对基准差异</span>
         <span class="hint" id="grid-hint">悬浮格子查看 IP 变动时间、MAC 与在线详情</span>
       </div>
@@ -144,6 +147,7 @@
   </div>
 
   <div class="wall-tooltip" id="wall-tooltip" hidden></div>
+  <script src="/labels.js" defer></script>
   <script src="/wall.js" defer></script>
 </body>
 </html>

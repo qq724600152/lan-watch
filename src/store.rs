@@ -57,6 +57,10 @@ pub struct DeviceDto {
     pub availability: f64,
     /// 用户为 IP 配置的备注（名字）；有备注时前端优先展示备注而非 MAC。
     pub note: String,
+    /// 设备表实际探测到的 MAC（不随备注覆盖，用于展示绑定不符）。
+    pub observed_mac: Option<String>,
+    /// IP↔MAC 绑定不符时的明确告警原因，正常为 None。
+    pub binding_warning: Option<String>,
 }
 
 /// 用户为网段内 IP 配置的静态 MAC 与备注（名字）。
@@ -66,6 +70,17 @@ pub struct IpLabelDto {
     pub mac: Option<String>,
     pub note: String,
     pub updated_at: i64,
+}
+
+/// 备注管理界面展示用：附带当前观测 MAC 与绑定不符告警。
+#[derive(Debug, Clone, Serialize)]
+pub struct IpLabelStatus {
+    pub ip: String,
+    pub mac: Option<String>,
+    pub note: String,
+    pub updated_at: i64,
+    pub observed_mac: Option<String>,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -864,7 +879,9 @@ impl Store {
                 } else {
                     0.0
                 },
+                observed_mac: row.get(1)?,
                 note: String::new(),
+                binding_warning: None,
             })
         })?;
         let mut devices = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -872,6 +889,7 @@ impl Store {
         drop(conn);
         // 叠加用户配置的静态 MAC 与备注；不写回 devices 表，避免影响真实 MAC 变化检测。
         let labels = self.label_map()?;
+        let warnings = self.binding_warnings(&labels, &devices)?;
         for device in &mut devices {
             if let Some(label) = labels.get(&device.ip) {
                 device.note = label.note.clone();
@@ -879,8 +897,84 @@ impl Store {
                     device.mac = Some(mac.clone());
                 }
             }
+            device.binding_warning = warnings.get(&device.ip).cloned();
         }
         Ok(devices)
+    }
+
+    /// 计算 IP↔MAC 绑定不符的告警：指定 IP 的实际 MAC 与绑定不同，
+    /// 或指定 MAC 出现在其它 IP 上，两种情况都必须在格子与清单中明确提示。
+    fn binding_warnings(
+        &self,
+        labels: &HashMap<String, IpLabelDto>,
+        devices: &[DeviceDto],
+    ) -> anyhow::Result<HashMap<String, String>> {
+        let observed: HashMap<String, String> = devices
+            .iter()
+            .filter_map(|d| {
+                d.observed_mac
+                    .as_ref()
+                    .map(|mac| (d.ip.clone(), mac.clone()))
+            })
+            .collect();
+        let mut mac_to_ips: HashMap<String, Vec<String>> = HashMap::new();
+        for (ip, mac) in &observed {
+            mac_to_ips.entry(mac.clone()).or_default().push(ip.clone());
+        }
+        let mut warnings = HashMap::new();
+        for (ip, label) in labels {
+            let Some(bound) = label.mac.as_deref() else {
+                continue;
+            };
+            if let Some(actual) = observed.get(ip).filter(|actual| actual.as_str() != bound) {
+                warnings.insert(
+                    ip.clone(),
+                    format!("绑定不符：{ip} 实际 MAC 为 {actual}，与绑定 {bound} 不一致"),
+                );
+            }
+            let others: Vec<String> = mac_to_ips
+                .get(bound)
+                .map(|ips| {
+                    ips.iter()
+                        .filter(|other| other.as_str() != ip)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !others.is_empty() {
+                let msg = format!(
+                    "绑定不符：MAC {bound} 已绑定至 {ip}，却出现在 {}",
+                    others.join("、")
+                );
+                warnings.entry(ip.clone()).or_insert_with(|| msg.clone());
+                for other in others {
+                    warnings.entry(other).or_insert_with(|| msg.clone());
+                }
+            }
+        }
+        Ok(warnings)
+    }
+
+    /// 备注管理界面展示：附带实际 MAC 与绑定不符提示。
+    pub fn list_label_status(&self) -> anyhow::Result<Vec<IpLabelStatus>> {
+        let devices = self.list_devices()?;
+        let by_ip: HashMap<String, &DeviceDto> =
+            devices.iter().map(|d| (d.ip.clone(), d)).collect();
+        Ok(self
+            .list_labels()?
+            .into_iter()
+            .map(|label| {
+                let device = by_ip.get(&label.ip).copied();
+                IpLabelStatus {
+                    ip: label.ip.clone(),
+                    mac: label.mac.clone(),
+                    note: label.note,
+                    updated_at: label.updated_at,
+                    observed_mac: device.and_then(|d| d.observed_mac.clone()),
+                    warning: device.and_then(|d| d.binding_warning.clone()),
+                }
+            })
+            .collect())
     }
 
     pub fn list_labels(&self) -> anyhow::Result<Vec<IpLabelDto>> {
@@ -2493,6 +2587,48 @@ mod tests {
         store.delete_label("127.0.0.9").unwrap();
         assert!(store.list_labels().unwrap().is_empty());
         assert!(store.list_devices().unwrap()[0].note.is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn binding_mismatch_flags_ip_and_mac_conflicts() {
+        let (store, path) = temp_store("binding_mismatch");
+        {
+            let conn = store.conn.lock().unwrap();
+            for (ip, mac) in [
+                ("10.0.0.1", "AA:AA:AA:AA:AA:01"),
+                ("10.0.0.2", "BB:BB:BB:BB:BB:02"),
+            ] {
+                conn.execute(
+                    "INSERT INTO devices (ip, ip_num, first_seen, last_seen, is_online, mac) \
+                     VALUES (?1, 0, 1000, 1000, 1, ?2)",
+                    params![ip, mac],
+                )
+                .unwrap();
+            }
+        }
+        // 将 10.0.0.1 绑定到 10.0.0.2 当前使用的 MAC，制造双重绑定不符。
+        store
+            .upsert_label("10.0.0.1", Some("BB:BB:BB:BB:BB:02"), "前台")
+            .unwrap();
+        let devices = store.list_devices().unwrap();
+        assert!(
+            devices[0].binding_warning.is_some(),
+            "IP 实际 MAC 与绑定不符须告警"
+        );
+        assert!(
+            devices[1].binding_warning.is_some(),
+            "绑定 MAC 出现在其它 IP 须告警"
+        );
+        assert_eq!(
+            devices[0].observed_mac.as_deref(),
+            Some("AA:AA:AA:AA:AA:01")
+        );
+        assert_eq!(devices[0].mac.as_deref(), Some("BB:BB:BB:BB:BB:02"));
+        let status = store.list_label_status().unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].observed_mac.as_deref(), Some("AA:AA:AA:AA:AA:01"));
+        assert!(status[0].warning.is_some());
         cleanup(&path);
     }
 

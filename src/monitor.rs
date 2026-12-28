@@ -52,6 +52,8 @@ pub struct IpSlotDto {
     pub recent_mac_change: bool,
     /// 用户配置的备注（名字），有备注时前端优先展示备注而非 MAC。
     pub note: String,
+    /// IP↔MAC 绑定不符告警，存在时格子必须闪烁提示。
+    pub binding_warning: Option<String>,
 }
 
 /// 按网段（域）拆分的独立视图，前端可只看某一个域而不与其他网段混在一起。
@@ -929,6 +931,14 @@ impl Monitor {
         let recent_events = store.events(200, generated_at - 86_400_000)?;
         let activity = store.recent_activity(generated_at)?;
         let labels = store.label_map()?;
+        let warnings: HashMap<String, String> = devices
+            .iter()
+            .filter_map(|d| {
+                d.binding_warning
+                    .as_ref()
+                    .map(|warning| (d.ip.clone(), warning.clone()))
+            })
+            .collect();
 
         // 每个网段（域）单独成组，避免不同网段的数据混在一起。
         let subnets = cfg.subnets.clone();
@@ -989,9 +999,11 @@ impl Monitor {
                                 recent_offline: recent_offline && !device.online,
                                 recent_mac_change,
                                 note: device.note.clone(),
+                                binding_warning: device.binding_warning.clone(),
                             },
                             None => {
                                 let label = labels.get(&key);
+                                let binding_warning = warnings.get(&key).cloned();
                                 IpSlotDto {
                                     ip: key,
                                     discovered: false,
@@ -1008,6 +1020,7 @@ impl Monitor {
                                     recent_offline: false,
                                     recent_mac_change: false,
                                     note: label.map(|item| item.note.clone()).unwrap_or_default(),
+                                    binding_warning,
                                 }
                             }
                         }

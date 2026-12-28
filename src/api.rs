@@ -127,6 +127,8 @@ pub fn router(state: AppState) -> Router {
         .route("/wall", get(wall_html))
         .route("/wall.js", get(wall_js))
         .route("/wall.css", get(wall_css))
+        .route("/labels.js", get(labels_js))
+        .route("/labels.css", get(labels_css))
         .merge(guarded)
         .layer(from_fn(security_headers))
         .with_state(state)
@@ -292,6 +294,21 @@ async fn index() -> Response {
 
 async fn app_js() -> Response {
     js(include_str!("../web/app.js"))
+}
+
+async fn labels_js() -> Response {
+    js(include_str!("../web/labels.js"))
+}
+
+async fn labels_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../web/labels.css"),
+    )
+        .into_response()
 }
 
 async fn style_css() -> Response {
@@ -568,7 +585,7 @@ fn normalize_mac(raw: Option<&str>) -> Result<Option<String>, ApiError> {
 
 async fn list_labels(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let store = state.monitor.store.clone();
-    let items = tokio::task::spawn_blocking(move || store.list_labels())
+    let items = tokio::task::spawn_blocking(move || store.list_label_status())
         .await
         .map_err(|err| anyhow::anyhow!("读取 IP 备注任务失败: {err}"))??;
     Ok(Json(json!({ "items": items })))
