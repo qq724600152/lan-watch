@@ -470,18 +470,18 @@ async fn occupancy(
     State(state): State<AppState>,
     Query(query): Query<OccupancyQuery>,
 ) -> ApiResult<Json<crate::store::OccupancyDto>> {
-    if let Some(subnet) = &query.subnet
-        && !subnet.trim().is_empty()
-        && subnet.trim().parse::<ipnet::IpNet>().is_err()
-    {
-        return Err(bad_request(format!("非法网段: {subnet}")));
-    }
     let subnet = query
         .subnet
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let retention = state.monitor.config.read().await.history_retention_days;
+    if let Some(domain) = subnet
+        && domain != crate::store::UNCLASSIFIED_DOMAIN
+        && domain.parse::<ipnet::IpNet>().is_err()
+    {
+        return Err(bad_request(format!("非法网段: {domain}")));
+    }
+    let cfg = state.monitor.config.read().await.clone();
     let span_secs = match query.minutes {
         Some(minutes) => minutes.clamp(5, 10_080) * 60,
         None => query.hours.unwrap_or(24).clamp(1, 720) * 3600,
@@ -491,7 +491,13 @@ async fn occupancy(
     let store = state.monitor.store.clone();
     // 同步 SQLite 窗口读取放进 blocking 池，且不持有 config 读锁，避免阻塞配置热更新。
     let data = tokio::task::spawn_blocking(move || {
-        store.occupancy(subnet.as_deref(), span_secs, bucket, retention)
+        store.occupancy_for_domain(
+            subnet.as_deref(),
+            &cfg.subnets,
+            span_secs,
+            bucket,
+            cfg.history_retention_days,
+        )
     })
     .await
     .map_err(|err| anyhow::anyhow!("占用图查询任务失败: {err}"))??;
@@ -514,16 +520,24 @@ async fn access_classification(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    if let Some(cidr) = subnet
-        && cidr.parse::<ipnet::IpNet>().is_err()
+    if let Some(domain) = subnet
+        && domain != crate::store::UNCLASSIFIED_DOMAIN
+        && domain.parse::<ipnet::IpNet>().is_err()
     {
-        return Err(bad_request(format!("非法网段: {cidr}")));
+        return Err(bad_request(format!("非法网段: {domain}")));
     }
-    let data = state.monitor.store.access_classification(
-        state.monitor.store.now_monotonic(),
-        &thresholds,
-        subnet,
-    )?;
+    let subnet = subnet.map(str::to_string);
+    let store = state.monitor.store.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        store.access_classification_for_domain(
+            store.now_monotonic(),
+            &thresholds,
+            subnet.as_deref(),
+            &cfg.subnets,
+        )
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("接入分类查询任务失败: {err}"))??;
     Ok(Json(data))
 }
 
@@ -545,7 +559,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, headers: HeaderMa
         tokio::time::Instant::now() + std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(2),
     );
-    match state.monitor.snapshot().await {
+    let mut initial = state.monitor.snapshot().await;
+    if initial.is_err() {
+        // SQLite 短暂忙时重试一次，避免新建 WS 连接长期无初始快照。
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        initial = state.monitor.snapshot().await;
+    }
+    match initial {
         Ok(data) => {
             if send_text(
                 &mut socket,
@@ -559,7 +579,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, headers: HeaderMa
                 return;
             }
         }
-        Err(err) => tracing::warn!("WebSocket 初始快照失败: {err}"),
+        Err(err) => tracing::warn!("WebSocket 初始快照失败（重试后仍失败）: {err}"),
     }
 
     loop {

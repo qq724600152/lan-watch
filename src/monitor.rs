@@ -15,7 +15,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc};
 
@@ -69,6 +69,7 @@ pub struct DomainDto {
 pub struct MaintenanceDto {
     pub retention_days: u32,
     pub last_prune: Option<PruneStats>,
+    pub last_prune_error: Option<String>,
     pub counts: StoreCounts,
 }
 
@@ -98,13 +99,17 @@ pub struct Monitor {
     pub auth: Arc<Auth>,
     pub config: Arc<RwLock<Config>>,
     pub tx: broadcast::Sender<WsMessage>,
-    scan_trigger: mpsc::UnboundedSender<()>,
+    scan_trigger: mpsc::Sender<()>,
     shutdown: Arc<Notify>,
     scan: Arc<RwLock<ScanInfo>>,
     cycles: Arc<AtomicU64>,
     maintenance: Arc<RwLock<MaintenanceDto>>,
-    /// 快照推送的最小间隔（毫秒），避免扫描/看门狗高频重建全量快照。
-    last_snapshot_at: AtomicI64,
+    /// 快照推送节流门闩（单调 Instant，避免系统时钟回拨冻结推送）。
+    snapshot_gate: std::sync::Mutex<Option<Instant>>,
+    /// 节流命中或生成失败时置位，由后台补发任务在窗口结束后补推最终快照。
+    snapshot_dirty: AtomicBool,
+    /// 后台服务指纹/主机名探查任务的全局并发上限，防止任务与 FD 无界累积。
+    enrich_gate: Arc<Semaphore>,
 }
 
 impl Monitor {
@@ -114,7 +119,7 @@ impl Monitor {
         config: Arc<RwLock<Config>>,
         tx: broadcast::Sender<WsMessage>,
         shutdown: Arc<Notify>,
-        scan_trigger: mpsc::UnboundedSender<()>,
+        scan_trigger: mpsc::Sender<()>,
     ) -> Self {
         Self {
             store: store.clone(),
@@ -133,10 +138,13 @@ impl Monitor {
                 detected_subnets: detect_subnets(),
             })),
             cycles: Arc::new(AtomicU64::new(0)),
-            last_snapshot_at: AtomicI64::new(0),
+            snapshot_gate: std::sync::Mutex::new(None),
+            snapshot_dirty: AtomicBool::new(false),
+            enrich_gate: Arc::new(Semaphore::new(16)),
             maintenance: Arc::new(RwLock::new(MaintenanceDto {
                 retention_days: crate::config::Config::default().history_retention_days,
                 last_prune: None,
+                last_prune_error: None,
                 counts: store.counts().unwrap_or_default(),
             })),
         }
@@ -156,26 +164,47 @@ impl Monitor {
         .map_err(|err| anyhow::anyhow!("清理任务异常: {err}"))??;
         // 定期清理过期登录会话；只操作 auth.db，不影响任何监控历史。
         let auth = self.auth.clone();
-        let at = stats.at;
-        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || auth.cleanup_sessions(at)).await {
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+            let now = auth.now_monotonic();
+            auth.cleanup_sessions(now)
+        })
+        .await
+        {
             tracing::warn!("登录会话定期清理失败: {err}");
         }
         let mut maintenance = self.maintenance.write().await;
         maintenance.retention_days = retention;
         maintenance.last_prune = Some(stats.clone());
+        maintenance.last_prune_error = None;
         maintenance.counts = counts;
         Ok(stats)
     }
 
-    pub async fn run(
-        self: Arc<Self>,
-        mut trigger: mpsc::UnboundedReceiver<()>,
-    ) -> anyhow::Result<()> {
+    pub async fn run(self: Arc<Self>, mut trigger: mpsc::Receiver<()>) -> anyhow::Result<()> {
         let detected = detect_subnets();
         tracing::info!(
             "本机网卡网段（仅供参考，未配置 subnets 时不会自动扫描）: {}",
             detected.join(", ")
         );
+
+        // 快照脏标记补发：节流命中或被丢弃的最终快照会在窗口结束后补推，
+        // 避免长扫描间隔下 WS 视图长期停留在旧状态。
+        {
+            let monitor = self.clone();
+            let shutdown = self.shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(400)) => {
+                            if monitor.snapshot_dirty.load(Ordering::SeqCst) {
+                                monitor.broadcast_snapshot().await;
+                            }
+                        }
+                        _ = shutdown.notified() => break,
+                    }
+                }
+            });
+        }
 
         let prober = Arc::new(Prober::new());
         let icmp_available = prober.icmp_capable();
@@ -412,8 +441,17 @@ impl Monitor {
                     Ok(settled) => {
                         tracing::info!("结算 {} 台脱离扫描范围设备的在线会话", settled.len());
                         events.extend(settled);
+                        // 结算成功后立即移出在线集合，避免看门狗继续探测范围外 IP。
+                        for ip in &stale {
+                            online_ips.remove(ip);
+                        }
                     }
-                    Err(err) => tracing::warn!("结算陈旧在线会话失败: {err}"),
+                    Err(err) => {
+                        tracing::warn!("结算陈旧在线会话失败: {err}");
+                        for ip in &stale {
+                            online_ips.remove(ip);
+                        }
+                    }
                 }
             }
 
@@ -427,19 +465,25 @@ impl Monitor {
             // 按时间触发清理（最多间隔 10 分钟），避免扫描间隔很大时
             // 每 60 轮才清理一次导致保留期被拉长（例如间隔 1 小时 = 60 小时才清）。
             if last_prune_attempt == 0 || ts - last_prune_attempt >= 600_000 {
-                last_prune_attempt = ts;
                 match self.prune_now().await {
-                    Ok(stats) if stats.events > 0 || stats.devices > 0 || stats.usage > 0 => {
-                        tracing::info!(
-                            "自维护清理：事件 {} 条、设备 {} 台、使用区间 {} 段（保留 {} 天）",
-                            stats.events,
-                            stats.devices,
-                            stats.usage,
-                            cfg.history_retention_days
-                        )
+                    Ok(stats) => {
+                        last_prune_attempt = ts;
+                        if stats.events > 0 || stats.devices > 0 || stats.usage > 0 {
+                            tracing::info!(
+                                "自维护清理：事件 {} 条、设备 {} 台、使用区间 {} 段（保留 {} 天）",
+                                stats.events,
+                                stats.devices,
+                                stats.usage,
+                                cfg.history_retention_days
+                            )
+                        }
                     }
-                    Ok(_) => {}
-                    Err(err) => tracing::warn!("自维护清理失败: {err}"),
+                    Err(err) => {
+                        tracing::warn!("自维护清理失败，60 秒后重试: {err}");
+                        // 失败后 60 秒退避重试，而非固定等满 10 分钟；UI 同步暴露失败原因。
+                        last_prune_attempt = ts.saturating_sub(540_000);
+                        self.maintenance.write().await.last_prune_error = Some(err.to_string());
+                    }
                 }
             }
 
@@ -509,6 +553,7 @@ impl Monitor {
         ts: &mut i64,
         last_push: &mut Instant,
     ) -> anyhow::Result<()> {
+        let mut chunk = chunk;
         if chunk.is_empty() {
             return Ok(());
         }
@@ -532,11 +577,15 @@ impl Monitor {
         } else {
             (HashSet::new(), Vec::new())
         };
-        // 即时复核成功的设备必须清零 miss_streak，否则两次偶发丢包会被当成「连续失败」。
+        // 即时复核成功的设备用复核结果替换原失败结果，避免 offline_threshold=1 时
+        // 已证实在网的设备被误判离线，也避免同轮重复计入 probes。
         if !recovered.is_empty() {
-            let ips: Vec<String> = recovered.into_iter().map(|ip| ip.to_string()).collect();
-            if let Err(err) = self.store.record_probe_success(&ips, *ts) {
-                tracing::warn!("记录复核成功探测失败: {err}");
+            let mut by_ip: HashMap<IpAddr, ProbeResult> =
+                recovered.into_iter().map(|r| (r.ip, r)).collect();
+            for result in &mut chunk {
+                if let Some(ok) = by_ip.remove(&result.ip) {
+                    *result = ok;
+                }
             }
         }
 
@@ -575,7 +624,7 @@ impl Monitor {
         prober: &Arc<Prober>,
         settings: &ProbeSettings,
         candidates: Vec<IpAddr>,
-    ) -> (HashSet<String>, Vec<IpAddr>) {
+    ) -> (HashSet<String>, Vec<ProbeResult>) {
         if candidates.is_empty() {
             return (HashSet::new(), Vec::new());
         }
@@ -588,11 +637,11 @@ impl Monitor {
                     let _permit = sem.acquire().await.ok()?;
                     let first = prober.probe_fast(ip, settings).await;
                     if first.online {
-                        return Some((ip, true));
+                        return Some((ip, Some(first)));
                     }
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     let second = prober.probe_fast(ip, settings).await;
-                    Some((ip, second.online))
+                    Some((ip, second.online.then_some(second)))
                 }
             })
             .buffer_unordered(limit)
@@ -602,9 +651,9 @@ impl Monitor {
             .flatten();
         let mut confirmed = HashSet::new();
         let mut recovered = Vec::new();
-        for (ip, online) in outcomes {
-            if online {
-                recovered.push(ip);
+        for (ip, result) in outcomes {
+            if let Some(result) = result {
+                recovered.push(result);
             } else {
                 confirmed.insert(ip.to_string());
             }
@@ -644,16 +693,22 @@ impl Monitor {
             .into_iter()
             .flatten()
             .collect();
-        // 首轮或复核中探测成功的设备都要清零 miss_streak，避免累计失败误判离线。
-        let (confirmed, mut recovered) = self
+        // 首轮或复核中探测成功的设备都要清零 miss_streak，避免累计失败误判离线；
+        // 30 秒内持续健康且无失败计数的设备跳过写库，降低看门狗写放大。
+        let (confirmed, recovered) = self
             .confirm_failures(prober, settings, failed.clone())
             .await;
-        recovered.extend(candidates.iter().copied().filter(|ip| !failed.contains(ip)));
-        if !recovered.is_empty() {
-            let ips: Vec<String> = recovered.into_iter().map(|ip| ip.to_string()).collect();
-            if let Err(err) = self.store.record_probe_success(&ips, now_ms()) {
-                tracing::warn!("记录看门狗成功探测失败: {err}");
-            }
+        let mut ips: Vec<String> = recovered.into_iter().map(|r| r.ip.to_string()).collect();
+        ips.extend(
+            candidates
+                .iter()
+                .filter(|ip| !failed.contains(ip))
+                .map(|ip| ip.to_string()),
+        );
+        if !ips.is_empty()
+            && let Err(err) = self.store.record_probe_success(&ips, now_ms(), 30_000)
+        {
+            tracing::warn!("记录看门狗成功探测失败: {err}");
         }
         if confirmed.is_empty() {
             return;
@@ -698,24 +753,36 @@ impl Monitor {
     }
 
     async fn broadcast_snapshot(&self) {
-        // 最小间隔限流：扫描/看门狗高频触发时不会连续重建全量快照拖垮扫描节奏。
-        let now = now_ms();
-        let prev = self.last_snapshot_at.load(Ordering::SeqCst);
-        if now - prev < 800
-            || self
-                .last_snapshot_at
-                .compare_exchange(prev, now, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
+        // 使用单调 Instant 节流 + 脏标记补发：既不会被系统时钟回拨冻结，
+        // 也不会把本轮最终快照静默吞掉；生成失败时释放门闩以便立即重试。
+        const MIN_INTERVAL: Duration = Duration::from_millis(800);
+        self.snapshot_dirty.store(true, Ordering::SeqCst);
+        let now = Instant::now();
         {
-            return;
+            let mut gate = self
+                .snapshot_gate
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if gate.is_some_and(|prev| now.duration_since(prev) < MIN_INTERVAL) {
+                return;
+            }
+            *gate = Some(now);
         }
         match self.snapshot().await {
             Ok(snapshot) => {
+                self.snapshot_dirty.store(false, Ordering::SeqCst);
                 let _ = self.tx.send(WsMessage::Snapshot {
                     data: Box::new(snapshot),
                 });
             }
-            Err(err) => tracing::warn!("本轮快照生成失败，保留上一轮视图: {err:#}"),
+            Err(err) => {
+                tracing::warn!("本轮快照生成失败，保留上一轮视图: {err:#}");
+                let mut gate = self
+                    .snapshot_gate
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                *gate = None;
+            }
         }
     }
 
@@ -734,33 +801,44 @@ impl Monitor {
             .map(|r| (r.ip.to_string(), r.open_ports.clone()))
             .collect();
         let store = self.store.clone();
+        let gate = self.enrich_gate.clone();
+        let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
-            futures::stream::iter(ips)
-                .map(|ip| {
-                    let store = store.clone();
-                    let ports = port_map.get(&ip).cloned().unwrap_or_default();
-                    async move {
-                        let addr: IpAddr = ip.parse().ok()?;
-                        let service = enrich::http_fingerprint(addr, &ports).await;
-                        if let Some(info) = service {
-                            let _ = store.set_service_info(&ip, &info);
-                        }
-                        let mut hostname = enrich::mdns_hostname(addr).await;
-                        if hostname.is_none() {
-                            hostname = enrich::nbns_hostname(addr).await;
-                        }
-                        if hostname.is_none() {
-                            hostname = reverse_hostname(addr).await;
-                        }
-                        if let Some(name) = hostname {
-                            let _ = store.set_hostname(&ip, &name);
-                        }
-                        Some(())
-                    }
-                })
-                .buffer_unordered(8)
-                .collect::<Vec<_>>()
-                .await;
+            // 全局门闩限制在途 enrich 任务数量，退出时立即取消，避免任务与 FD 累积。
+            let Ok(_permit) = gate.acquire_owned().await else {
+                return;
+            };
+            tokio::select! {
+                _ = async {
+                    futures::stream::iter(ips)
+                        .map(|ip| {
+                            let store = store.clone();
+                            let ports = port_map.get(&ip).cloned().unwrap_or_default();
+                            async move {
+                                let addr: IpAddr = ip.parse().ok()?;
+                                let service = enrich::http_fingerprint(addr, &ports).await;
+                                if let Some(info) = service {
+                                    let _ = store.set_service_info(&ip, &info);
+                                }
+                                let mut hostname = enrich::mdns_hostname(addr).await;
+                                if hostname.is_none() {
+                                    hostname = enrich::nbns_hostname(addr).await;
+                                }
+                                if hostname.is_none() {
+                                    hostname = reverse_hostname(addr).await;
+                                }
+                                if let Some(name) = hostname {
+                                    let _ = store.set_hostname(&ip, &name);
+                                }
+                                Some(())
+                            }
+                        })
+                        .buffer_unordered(8)
+                        .collect::<Vec<_>>()
+                        .await;
+                } => {}
+                _ = shutdown.notified() => {}
+            }
         });
     }
 
@@ -793,10 +871,21 @@ impl Monitor {
     pub async fn snapshot(&self) -> anyhow::Result<Snapshot> {
         let cfg = self.config.read().await.clone();
         let scan = self.scan.read().await.clone();
-        // 与写入事件共用单调时钟，避免 NTP 回拨导致窗口查询漏掉近期会话与离线标记。
-        let generated_at = self.store.now_monotonic();
-        // counts() 为 3 次全表 COUNT(*)，仅在 prune_now 定期刷新，避免每次快照全表扫描。
         let maintenance = self.maintenance.read().await.clone();
+        // 同步 SQLite 多表窗口查询放到 blocking 池，避免阻塞 Tokio worker。
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || Self::snapshot_sync(&store, cfg, scan, maintenance))
+            .await
+            .map_err(|err| anyhow::anyhow!("快照任务异常: {err}"))?
+    }
+
+    fn snapshot_sync(
+        store: &Store,
+        cfg: Config,
+        scan: ScanInfo,
+        maintenance: MaintenanceDto,
+    ) -> anyhow::Result<Snapshot> {
+        let generated_at = store.now_monotonic();
 
         // 未配置网段时：不自动展开网卡 IP，也不展示任何设备数据或网格槽位。
         if cfg.subnets.is_empty() {
@@ -821,31 +910,22 @@ impl Monitor {
                 recent_events: Vec::new(),
                 scan,
                 domains: Vec::new(),
-                access: self
-                    .store
-                    .access_classification(generated_at, &AccessThresholds::from_config(&cfg), None)
-                    .unwrap_or_else(|_| AccessDto {
-                        from: generated_at,
-                        to: generated_at,
-                        window_minutes: cfg.access_window_minutes,
-                        window_label: String::new(),
-                        thresholds: AccessThresholds::from_config(&cfg),
-                        by_mac: HashMap::new(),
-                        lan_count: 0,
-                        wifi_count: 0,
-                    }),
+                access: store.access_classification_for_domain(
+                    generated_at,
+                    &AccessThresholds::from_config(&cfg),
+                    None,
+                    &cfg.subnets,
+                )?,
                 maintenance,
             });
         }
 
-        let devices = self.store.list_devices()?;
+        let devices = store.list_devices()?;
         let stats = stats_from_devices(&devices);
-        let trend_window = self
-            .store
-            .trend_window(cfg.trend_hours, cfg.history_retention_days)?;
+        let trend_window = store.trend_window(cfg.trend_hours, cfg.history_retention_days)?;
         let trend = Store::trend_counts(&trend_window, 72, None);
-        let recent_events = self.store.events(200, generated_at - 86_400_000)?;
-        let activity = self.store.recent_activity(generated_at)?;
+        let recent_events = store.events(200, generated_at - 86_400_000)?;
+        let activity = store.recent_activity(generated_at)?;
 
         // 每个网段（域）单独成组，避免不同网段的数据混在一起。
         let subnets = cfg.subnets.clone();
@@ -947,24 +1027,18 @@ impl Monitor {
             recent_events,
             scan,
             domains,
-            access: self
-                .store
-                .access_classification(generated_at, &AccessThresholds::from_config(&cfg), None)
-                .unwrap_or_else(|_| AccessDto {
-                    from: generated_at,
-                    to: generated_at,
-                    window_minutes: cfg.access_window_minutes,
-                    window_label: String::new(),
-                    thresholds: AccessThresholds::from_config(&cfg),
-                    by_mac: HashMap::new(),
-                    lan_count: 0,
-                    wifi_count: 0,
-                }),
+            access: store.access_classification_for_domain(
+                generated_at,
+                &AccessThresholds::from_config(&cfg),
+                None,
+                &cfg.subnets,
+            )?,
             maintenance,
         })
     }
 
+    /// 手动扫描请求合并：容量为 1 的信道保证多次连点/连续配置保存不会积压多轮全量扫描。
     pub fn trigger_scan(&self) {
-        let _ = self.scan_trigger.send(());
+        let _ = self.scan_trigger.try_send(());
     }
 }

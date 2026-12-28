@@ -1,11 +1,12 @@
 use crate::net::{ProbeResult, ip_in_cidr};
 use chrono::{DateTime, Local};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::ToSql;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_WINDOW_EVENTS: usize = 500_000;
 /// 网格「刚离线」标记的判定窗口（与前端 30 分钟口径一致）。
 pub const RECENT_OFFLINE_MS: i64 = 30 * 60_000;
+/// 不属于任何已配置网段的设备域名称。
+pub const UNCLASSIFIED_DOMAIN: &str = "未归类 IP";
+
+fn ip_in_domain(ip: &str, cidr: Option<&str>, subnets: &[String]) -> bool {
+    match cidr {
+        None => true,
+        Some(domain) if domain == UNCLASSIFIED_DOMAIN => ip
+            .parse::<IpAddr>()
+            .ok()
+            .is_none_or(|addr| !subnets.iter().any(|subnet| ip_in_cidr(addr, subnet))),
+        Some(domain) => ip
+            .parse::<IpAddr>()
+            .is_ok_and(|addr| ip_in_cidr(addr, domain)),
+    }
+}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -229,11 +245,22 @@ pub struct AccessDto {
     pub wifi_count: usize,
 }
 
+/// 系统时钟单次允许的最大前跳步长（5 分钟），避免大幅前跳触发提前清理。
+const MAX_CLOCK_STEP_MS: i64 = 300_000;
+/// 事件与使用区间硬行数上限：极端抖动场景下约束磁盘占用的理论上界。
+const MAX_EVENT_ROWS: i64 = 2_000_000;
+const MAX_USAGE_ROWS: i64 = 400_000;
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    db_path: std::path::PathBuf,
     /// 单调写入时钟：防止 NTP 校时回拨使事件按 (ts, id) 排序与状态机实际顺序不一致。
     last_ts: Arc<AtomicI64>,
+    /// 上次观测到的墙上时钟，用于约束大幅前跳。
+    last_wall_ms: Arc<AtomicI64>,
+    /// VACUUM 或 WAL 截断因忙被跳过时置位，后续清理轮次重试。
+    vacuum_pending: Arc<AtomicBool>,
 }
 
 type DeviceRow = (
@@ -306,6 +333,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_usage_ip_start ON ip_usage(ip, start_ts);
             CREATE INDEX IF NOT EXISTS idx_usage_start ON ip_usage(start_ts);
             CREATE INDEX IF NOT EXISTS idx_usage_open ON ip_usage(end_ts, last_seen);
+            CREATE INDEX IF NOT EXISTS idx_usage_end ON ip_usage(end_ts);
             "#,
         )?;
         let has_method = {
@@ -340,7 +368,10 @@ impl Store {
             .unwrap_or(0);
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path: path.to_path_buf(),
             last_ts: Arc::new(AtomicI64::new(max_ts)),
+            last_wall_ms: Arc::new(AtomicI64::new(now_ms())),
+            vacuum_pending: Arc::new(AtomicBool::new(false)),
         };
         // 重启结算使用库内最后活动时刻而非当前墙上时钟：停机期不计入任何在线账，
         // 也避免系统时钟回拨 / 空库把单调时钟推到未来。
@@ -350,9 +381,15 @@ impl Store {
         Ok(store)
     }
 
-    /// 事件/会话时间戳单调递增；系统时钟回拨时沿用上次已落库时间，保证状态机顺序。
+    /// 事件/会话时间戳单调递增；回拨时沿用上次已落库时间，前跳超过 5 分钟则限幅，
+    /// 保证状态机顺序，也避免 NTP 大幅前跳触发提前清理历史。
     fn monotonic_ts(&self, ts: i64) -> i64 {
-        self.last_ts.fetch_max(ts, Ordering::SeqCst).max(ts)
+        let prev_wall = self.last_wall_ms.fetch_max(now_ms(), Ordering::SeqCst);
+        let ceiling = prev_wall.saturating_add(MAX_CLOCK_STEP_MS);
+        let bounded = ts.min(ceiling);
+        self.last_ts
+            .fetch_max(bounded, Ordering::SeqCst)
+            .max(bounded)
     }
 
     /// 与写入事件保持同一单调时钟的「当前时间」，供所有按时间戳查询的读接口使用，
@@ -363,30 +400,44 @@ impl Store {
 
     /// 记录看门狗 / 即时复核中的成功探测：清零连续失败计数，避免偶发扫描丢包
     /// 被误累计为「连续失败」而提前判离线；同时刷新最近探测时间与在线使用段。
-    pub fn record_probe_success(&self, ips: &[String], ts: i64) -> anyhow::Result<()> {
+    /// 记录看门狗成功探测。grace_ms 内持续健康且 miss_streak=0 的设备跳过写库，
+    /// 避免每 2 秒对全部在线设备做双表 UPDATE 造成 WAL 写放大。
+    pub fn record_probe_success(
+        &self,
+        ips: &[String],
+        ts: i64,
+        grace_ms: i64,
+    ) -> anyhow::Result<()> {
         if ips.is_empty() {
             return Ok(());
         }
         let ts = self.monotonic_ts(ts);
+        let floor = ts - grace_ms;
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         let tx = conn.unchecked_transaction()?;
+        let mut changed = false;
         for ip in ips {
             let updated = tx.execute(
                 "UPDATE devices SET miss_streak = 0, last_seen = ?2, \
-                 probes = probes + 1, hits = hits + 1 WHERE ip = ?1 AND is_online = 1",
-                params![ip, ts],
+                 probes = probes + 1, hits = hits + 1 \
+                 WHERE ip = ?1 AND is_online = 1 AND (miss_streak != 0 OR last_seen < ?3)",
+                params![ip, ts, floor],
             )?;
             if updated > 0 {
+                changed = true;
                 tx.execute(
-                    "UPDATE ip_usage SET last_seen = ?2 WHERE ip = ?1 AND end_ts IS NULL",
-                    params![ip, ts],
+                    "UPDATE ip_usage SET last_seen = ?2 \
+                     WHERE ip = ?1 AND end_ts IS NULL AND last_seen < ?3",
+                    params![ip, ts, floor],
                 )?;
             }
         }
-        tx.commit()?;
+        if changed {
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -403,7 +454,7 @@ impl Store {
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(1)?,
                     row.get::<_, i64>(2)?,
                 ))
             })?
@@ -412,6 +463,7 @@ impl Store {
 
         let tx = conn.unchecked_transaction()?;
         for (ip, since, last_seen) in rows {
+            let since = since.unwrap_or(last_seen);
             let end = last_seen.max(since).min(ts);
             let elapsed = (end - since).max(0);
             tx.execute(
@@ -585,10 +637,13 @@ impl Store {
                 )) => {
                     let changed = mac.is_some() && mac != old_mac;
                     let merged_mac = mac.or_else(|| old_mac.clone());
-                    tx.execute(
-                        "UPDATE devices SET mac = ?2 WHERE id = ?1",
-                        params![id, merged_mac],
-                    )?;
+                    // 仅在 MAC 真正变化时写库，避免每轮每台设备产生冗余 UPDATE 与 WAL 帧。
+                    if merged_mac != old_mac {
+                        tx.execute(
+                            "UPDATE devices SET mac = ?2 WHERE id = ?1",
+                            params![id, merged_mac],
+                        )?;
+                    }
                     (
                         id, on, since, probes, hits, sessions, latency, merged_mac, changed,
                     )
@@ -862,22 +917,66 @@ impl Store {
 
     /// 按「最新 N 条」读取窗口事件并返回升序，避免数据爆炸时截断丢掉最新状态。
     /// 若发生截断，调用方应以首条事件的 ts 作为新的窗口起点重算基线。
+    #[cfg(test)]
     pub fn raw_events_window(
         &self,
         from: i64,
         to: i64,
         limit: usize,
     ) -> anyhow::Result<(Vec<RawEvent>, bool)> {
+        self.raw_events_window_scoped(from, to, None, limit)
+    }
+
+    /// 按目标 IP 集合限定事件读取，避免其他网段的高频事件挤占目标域的限额。
+    pub fn raw_events_window_for_ips(
+        &self,
+        from: i64,
+        to: i64,
+        ips: &HashSet<String>,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<RawEvent>, bool)> {
+        if ips.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        // 超长 IN 列表会触及 SQLite 变量上限，回退到全局读取并由调用方过滤。
+        if ips.len() > 900 {
+            return self.raw_events_window_scoped(from, to, None, limit);
+        }
+        self.raw_events_window_scoped(from, to, Some(ips), limit)
+    }
+
+    fn raw_events_window_scoped(
+        &self,
+        from: i64,
+        to: i64,
+        ips: Option<&HashSet<String>>,
+        limit: usize,
+    ) -> anyhow::Result<(Vec<RawEvent>, bool)> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
-        let mut stmt = conn.prepare(
-            "SELECT ts, ip, kind FROM events WHERE ts >= ?1 AND ts <= ?2 \
-             ORDER BY ts DESC, id DESC LIMIT ?3",
-        )?;
+        let sql = match ips {
+            Some(set) if !set.is_empty() => format!(
+                "SELECT ts, ip, kind FROM events WHERE ts >= ? AND ts <= ? \
+                 AND ip IN ({}) ORDER BY ts DESC, id DESC LIMIT ?",
+                vec!["?"; set.len()].join(",")
+            ),
+            _ => "SELECT ts, ip, kind FROM events WHERE ts >= ? AND ts <= ? \
+                  ORDER BY ts DESC, id DESC LIMIT ?"
+                .to_string(),
+        };
+        let limit_i64 = limit as i64;
+        let mut binds: Vec<&dyn ToSql> = vec![&from, &to];
+        if let Some(set) = ips {
+            for ip in set {
+                binds.push(ip);
+            }
+        }
+        binds.push(&limit_i64);
+        let mut stmt = conn.prepare(&sql)?;
         let mut events = stmt
-            .query_map(params![from, to, limit as i64], |row| {
+            .query_map(params_from_iter(binds), |row| {
                 Ok(RawEvent {
                     ts: row.get(0)?,
                     ip: row.get(1)?,
@@ -897,7 +996,8 @@ impl Store {
         to: i64,
         ips: &HashSet<String>,
     ) -> anyhow::Result<EventWindow> {
-        let (events, truncated) = self.raw_events_window(from, to, MAX_WINDOW_EVENTS)?;
+        let (events, truncated) =
+            self.raw_events_window_for_ips(from, to, ips, MAX_WINDOW_EVENTS)?;
         // 截断时只保留最新事件，并把窗口起点/基线对齐到首条保留事件，避免用过时基线错算当前在线数。
         let effective_from = if truncated {
             events.first().map(|event| event.ts).unwrap_or(from)
@@ -984,9 +1084,22 @@ impl Store {
     }
 
     /// 坐席占用矩阵：按 IP × 时间桶还原在线/离线/未采集状态。
+    #[cfg(test)]
     pub fn occupancy(
         &self,
         cidr: Option<&str>,
+        span_secs: u32,
+        bucket_secs: u32,
+        retention_days: u32,
+    ) -> anyhow::Result<OccupancyDto> {
+        self.occupancy_for_domain(cidr, &[], span_secs, bucket_secs, retention_days)
+    }
+
+    /// 支持「未归类 IP」等域过滤的占用矩阵查询。
+    pub fn occupancy_for_domain(
+        &self,
+        cidr: Option<&str>,
+        subnets: &[String],
         span_secs: u32,
         bucket_secs: u32,
         retention_days: u32,
@@ -1003,18 +1116,12 @@ impl Store {
         let devices: Vec<DeviceDto> = self
             .list_devices()?
             .into_iter()
-            .filter(|device| match cidr {
-                Some(cidr) => device
-                    .ip
-                    .parse::<IpAddr>()
-                    .map(|ip| ip_in_cidr(ip, cidr))
-                    .unwrap_or(false),
-                None => true,
-            })
+            .filter(|device| ip_in_domain(&device.ip, cidr, subnets))
             .collect();
         let allowed: HashSet<String> = devices.iter().map(|d| d.ip.clone()).collect();
 
-        let (events, truncated) = self.raw_events_window(from, to, MAX_WINDOW_EVENTS)?;
+        let (events, truncated) =
+            self.raw_events_window_for_ips(from, to, &allowed, MAX_WINDOW_EVENTS)?;
         // 截断时丢弃较早的时间桶并前移窗口，使 retained 基线与显示桶严格对齐。
         let (from, buckets, events) = if truncated {
             let first = events.first().map(|e| e.ts).unwrap_or(from);
@@ -1147,20 +1254,42 @@ impl Store {
             tx.execute(
                 "INSERT INTO events (ip, ts, kind, latency_ms) \
                  SELECT d.ip, ?1, 'online', NULL FROM devices d \
-                 WHERE d.is_online = 1 \
+                 WHERE d.is_online = 1 AND d.last_seen >= ?2 \
                    AND (SELECT e.kind FROM events e WHERE e.ip = d.ip \
                         ORDER BY e.ts DESC, e.id DESC LIMIT 1) = 'online' \
                    AND (SELECT MAX(e.ts) FROM events e WHERE e.ip = d.ip) < ?1",
-                params![cutoff],
+                params![cutoff, cutoff],
             )?;
-            let events = tx.execute("DELETE FROM events WHERE ts < ?1", params![cutoff])?;
-            let usage = tx.execute(
+            let mut events = tx.execute("DELETE FROM events WHERE ts < ?1", params![cutoff])?;
+            let mut usage = tx.execute(
                 "DELETE FROM ip_usage WHERE end_ts IS NOT NULL AND end_ts < ?1",
                 params![cutoff],
             )? + tx.execute(
                 "DELETE FROM ip_usage WHERE end_ts IS NULL AND last_seen < ?1",
                 params![cutoff],
             )?;
+            // 硬行数上限：极端抖动下按时间删除可能来不及生效，淘汰最旧记录以约束磁盘理论上界。
+            let event_rows: i64 = tx.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+            if event_rows > MAX_EVENT_ROWS {
+                let trimmed = tx.execute(
+                    "DELETE FROM events WHERE id IN \
+                     (SELECT id FROM events ORDER BY ts ASC, id ASC LIMIT ?1)",
+                    params![event_rows - MAX_EVENT_ROWS],
+                )?;
+                events += trimmed;
+                tracing::warn!("事件表达到硬上限 {MAX_EVENT_ROWS}，淘汰最旧 {trimmed} 条");
+            }
+            let usage_rows: i64 =
+                tx.query_row("SELECT COUNT(*) FROM ip_usage", [], |r| r.get(0))?;
+            if usage_rows > MAX_USAGE_ROWS {
+                let trimmed = tx.execute(
+                    "DELETE FROM ip_usage WHERE id IN \
+                     (SELECT id FROM ip_usage ORDER BY start_ts ASC, id ASC LIMIT ?1)",
+                    params![usage_rows - MAX_USAGE_ROWS],
+                )?;
+                usage += trimmed;
+                tracing::warn!("使用区间表达到硬上限 {MAX_USAGE_ROWS}，淘汰最旧 {trimmed} 条");
+            }
             // 设备本身只在长期失联且保留期内没有事件时才清理，避免丢失还在活跃的历史。
             let mut del_devices = tx.prepare(
                 "DELETE FROM devices WHERE last_seen < ?1 AND NOT EXISTS \
@@ -1185,27 +1314,44 @@ impl Store {
                 cutoff,
                 at,
             };
-            let vacuum_due = stats.events + stats.devices + stats.usage >= 1000;
             tx.commit()?;
+            let freelist: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+                .unwrap_or(0);
+            let pages: i64 = conn
+                .query_row("PRAGMA page_count", [], |row| row.get(0))
+                .unwrap_or(1);
+            let vacuum_due = stats.events + stats.devices + stats.usage >= 1000
+                || self.vacuum_pending.load(Ordering::SeqCst)
+                || freelist * 5 >= pages;
             (stats, vacuum_due)
         };
-        // 释放 Mutex 后再做重型空间回收，且仅在锁空闲时 opportunistic 执行：
-        // VACUUM 会重写整库，不能让所有读写无限期排队等待它。
+        // 释放 Mutex 后再做重型空间回收，且仅在锁空闲时 opportunistic 执行；
+        // 忙时置位 pending，后续轮次持续重试，避免保留期调小后磁盘高水位不释放。
         if vacuum_due {
             match self.conn.try_lock() {
-                Ok(conn) => {
-                    if let Err(err) = conn.execute_batch("VACUUM") {
+                Ok(conn) => match conn.execute_batch("VACUUM") {
+                    Ok(()) => self.vacuum_pending.store(false, Ordering::SeqCst),
+                    Err(err) => {
                         tracing::warn!("数据库空间回收（VACUUM）失败: {err}");
+                        self.vacuum_pending.store(true, Ordering::SeqCst);
                     }
+                },
+                Err(_) => {
+                    tracing::debug!("数据库忙，跳过本轮 VACUUM，下轮重试");
+                    self.vacuum_pending.store(true, Ordering::SeqCst);
                 }
-                Err(_) => tracing::debug!("数据库忙，跳过本轮 VACUUM"),
             }
         }
         if let Ok(conn) = self.conn.try_lock() {
             // WAL 截断，避免长时间运行后 -wal 文件无限增长。
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                row.get::<_, i64>(0)
-            });
+            let busy: i64 = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap_or(-1);
+            if busy != 0 {
+                tracing::debug!("WAL 检查点未完全截断: busy={busy}");
+                self.vacuum_pending.store(true, Ordering::SeqCst);
+            }
         }
         Ok(stats)
     }
@@ -1275,11 +1421,23 @@ impl Store {
 
     /// 按 MAC 汇总指定窗口内的在线率与上下线次数，标注 LAN 接入 / 疑似 WiFi 接入。
     /// 所有阈值统一基于 `thresholds.window_minutes` 的滚动窗口（默认最近 24 小时）。
+    #[cfg(test)]
     pub fn access_classification(
         &self,
         now: i64,
         thresholds: &AccessThresholds,
         cidr: Option<&str>,
+    ) -> anyhow::Result<AccessDto> {
+        self.access_classification_for_domain(now, thresholds, cidr, &[])
+    }
+
+    /// 支持「未归类 IP」等域过滤的接入类型统计。
+    pub fn access_classification_for_domain(
+        &self,
+        now: i64,
+        thresholds: &AccessThresholds,
+        cidr: Option<&str>,
+        subnets: &[String],
     ) -> anyhow::Result<AccessDto> {
         let window_ms = thresholds.window_minutes as i64 * 60_000;
         let from = now - window_ms;
@@ -1291,7 +1449,8 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         let mut stmt = conn.prepare(
             "SELECT ip, mac, start_ts, end_ts FROM ip_usage \
-             WHERE start_ts <= ?2 AND (end_ts IS NULL OR end_ts >= ?1)",
+             WHERE start_ts <= ?2 AND (end_ts IS NULL OR end_ts >= ?1) \
+             ORDER BY start_ts DESC LIMIT 200000",
         )?;
         let rows = stmt.query_map(params![from, now], |row| {
             Ok((
@@ -1309,11 +1468,7 @@ impl Store {
         let mut grouped: HashMap<String, Agg> = HashMap::new();
         for row in rows {
             let (ip, mac, start_ts, end_ts) = row?;
-            if let Some(cidr) = cidr
-                && !ip
-                    .parse::<IpAddr>()
-                    .is_ok_and(|addr| ip_in_cidr(addr, cidr))
-            {
+            if !ip_in_domain(&ip, cidr, subnets) {
                 continue;
             }
             let Some(mac) = mac.filter(|m| !m.trim().is_empty()) else {
@@ -1420,11 +1575,20 @@ impl Store {
         let page_size: i64 = conn
             .query_row("PRAGMA page_size", [], |row| row.get(0))
             .unwrap_or(0);
+        let mut db_bytes = pages.saturating_mul(page_size);
+        // 磁盘实际占用还包含 WAL / SHM，不能只统计主库页数。
+        for suffix in ["-wal", "-shm"] {
+            let mut name = self.db_path.as_os_str().to_os_string();
+            name.push(suffix);
+            if let Ok(meta) = std::fs::metadata(std::path::PathBuf::from(name)) {
+                db_bytes = db_bytes.saturating_add(meta.len() as i64);
+            }
+        }
         Ok(StoreCounts {
             devices: scalar("SELECT COUNT(*) FROM devices")?,
             events: scalar("SELECT COUNT(*) FROM events")?,
             usage: scalar("SELECT COUNT(*) FROM ip_usage")?,
-            db_bytes: pages.saturating_mul(page_size),
+            db_bytes,
         })
     }
 }
@@ -1660,7 +1824,7 @@ mod tests {
             .unwrap();
         // 看门狗成功探测刷新 last_seen 并清零 miss_streak，停机结算应截止到该时刻。
         store
-            .record_probe_success(&["127.0.0.9".to_string()], 7_000)
+            .record_probe_success(&["127.0.0.9".to_string()], 7_000, 0)
             .unwrap();
         store.close_stale_sessions(9_000).unwrap();
         assert!(!store.list_devices().unwrap()[0].online);
@@ -1945,7 +2109,7 @@ mod tests {
             )
             .unwrap();
         store
-            .record_probe_success(std::slice::from_ref(&ip), 3_000)
+            .record_probe_success(std::slice::from_ref(&ip), 3_000, 0)
             .unwrap();
         // 第 2 次扫描丢包时 streak 应从 0 重新计数，不达到阈值 2。
         store
@@ -2147,6 +2311,81 @@ mod tests {
         let usage = store.device_usage("127.0.0.9", 10).unwrap();
         assert_eq!(usage.len(), 1);
         assert_eq!(usage[0].mac.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn unclassified_domain_filters_occupancy_and_access() {
+        let (store, path) = temp_store("unclassified");
+        let now = store.now_monotonic();
+        {
+            let conn = store.conn.lock().unwrap();
+            for (ip, mac) in [
+                ("127.0.0.9", "AA:AA:AA:AA:AA:09"),
+                ("10.0.0.5", "BB:BB:BB:BB:BB:05"),
+            ] {
+                conn.execute(
+                    "INSERT INTO devices (ip, ip_num, first_seen, last_seen, is_online) \
+                     VALUES (?1, 0, ?2, ?2, 0)",
+                    params![ip, now],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO ip_usage (ip, mac, start_ts, end_ts, last_seen) \
+                     VALUES (?1, ?2, ?3, ?4, ?4)",
+                    params![ip, mac, now - 5_000, now],
+                )
+                .unwrap();
+            }
+        }
+        let subnets = vec!["10.0.0.0/24".to_string()];
+        let occ = store
+            .occupancy_for_domain(Some(UNCLASSIFIED_DOMAIN), &subnets, 1_800, 300, 90)
+            .unwrap();
+        assert_eq!(occ.rows.len(), 1);
+        assert_eq!(occ.rows[0].ip, "127.0.0.9");
+        let th = AccessThresholds::from_config(&crate::config::Config::default());
+        let access = store
+            .access_classification_for_domain(now, &th, Some(UNCLASSIFIED_DOMAIN), &subnets)
+            .unwrap();
+        assert_eq!(access.by_mac.len(), 1);
+        assert!(access.by_mac.contains_key("AA:AA:AA:AA:AA:09"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn window_events_scoped_to_requested_ips() {
+        let (store, path) = temp_store("scoped_events");
+        {
+            let conn = store.conn.lock().unwrap();
+            for ip in ["127.0.0.9", "127.0.0.10"] {
+                conn.execute(
+                    "INSERT INTO events (ip, ts, kind) VALUES (?1, 1000, 'online')",
+                    params![ip],
+                )
+                .unwrap();
+            }
+        }
+        let mut allowed = HashSet::new();
+        allowed.insert("127.0.0.9".to_string());
+        let (events, truncated) = store
+            .raw_events_window_for_ips(0, 2_000, &allowed, 100)
+            .unwrap();
+        assert!(!truncated);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].ip, "127.0.0.9");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn clock_forward_jump_is_bounded() {
+        let (store, path) = temp_store("forward_jump");
+        let wall = now_ms();
+        let ts = store.monotonic_ts(wall + 86_400_000);
+        assert!(
+            ts <= wall + MAX_CLOCK_STEP_MS + 1_000,
+            "大幅前跳必须被限幅，避免提前清理历史: {ts}"
+        );
         cleanup(&path);
     }
 }

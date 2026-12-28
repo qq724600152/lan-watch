@@ -21,10 +21,13 @@
   let follow = true;
   let refreshTimer = null;
   let reqSeq = 0;
+  let snapSeq = 0;
   let gridKey = '';
   const slotEls = new Map();
   const rowMap = new Map();
   const usageCache = new Map();
+  const usagePending = new Map();
+  const changeCache = new Map();
   const trendCanvas = $('trend-canvas');
   const trendCtx = trendCanvas.getContext('2d');
 
@@ -59,18 +62,45 @@
   function isChange(prev, cur) {
     return cur !== prev && (cur !== 0 || prev !== 0);
   }
-  function countChanges(cells) {
-    let n = 0;
-    for (let i = 1; i < cells.length; i++) {
-      if (isChange(cells[i - 1], cells[i])) n++;
+  // 增量缓存每个 IP 到指定时间片的「最近变动下标 / 累计变动次数」，
+  // 使轮播从 O(IP × 桶数) 降为每片 O(IP)。
+  function rowChangeInfo(ip, cells, upTo) {
+    const target = Math.min(upTo, cells.length - 1);
+    if (target < 0) return { idx: -1, changes: 0 };
+    const hit = changeCache.get(ip);
+    if (hit && hit.cells === cells && hit.upTo === target) return hit;
+    let idx = -1;
+    let changes = 0;
+    if (hit && hit.cells === cells && hit.upTo === target - 1) {
+      idx = hit.idx;
+      changes = hit.changes;
+      if (isChange(cells[target - 1], cells[target])) {
+        idx = target;
+        changes++;
+      }
+    } else {
+      for (let i = 1; i <= target; i++) {
+        if (isChange(cells[i - 1], cells[i])) {
+          idx = i;
+          changes++;
+        }
+      }
     }
-    return n;
+    const info = { cells, upTo: target, idx, changes };
+    changeCache.set(ip, info);
+    return info;
   }
-  function lastChangeIndex(cells, upTo) {
-    for (let i = Math.min(upTo, cells.length - 1); i >= 1; i--) {
-      if (isChange(cells[i - 1], cells[i])) return i;
+  // 末桶统一由快照补全「已发现但未采集」的格子，保证格子、tooltip 与 KPI 口径一致。
+  function resolveCell(entry, index) {
+    const cells = rowMap.get(entry.ip)?.cells || [];
+    const lastBucket = Math.max(0, (occupancy?.buckets?.length || 1) - 1);
+    let v = cells[index] ?? 0;
+    let patched = false;
+    if (v === 0 && index === lastBucket && entry.slot.discovered) {
+      v = entry.slot.online ? 1 : 2;
+      patched = true;
     }
-    return -1;
+    return { v, patched, cells };
   }
   function occupancyRate(row) {
     return row?.known_buckets ? (row.online_buckets / row.known_buckets) * 100 : 0;
@@ -79,7 +109,8 @@
   function buildGrid() {
     const groupsEl = $('wall-groups');
     const domains = (snapshot?.domains || []).filter((d) => domain === 'all' || d.name === domain);
-    const key = `${domains.map((d) => d.name).join('|')}|${cellSize}`;
+    // 键包含每个域的槽位 IP 列表：设备增减时才重建 DOM，内容变化时只更新文本与状态。
+    const key = `${domains.map((d) => `${d.name}:${(d.slots || []).map((s) => s.ip).join(',')}`).join('|')}|${cellSize}`;
     if (key === gridKey) return;
     gridKey = key;
     slotEls.clear();
@@ -119,43 +150,48 @@
     updateGrid(false);
   }
 
+  function syncSlots() {
+    const domains = (snapshot?.domains || []).filter((d) => domain === 'all' || d.name === domain);
+    for (const d of domains) {
+      for (const slot of d.slots || []) {
+        const entry = slotEls.get(`${d.name}\0${slot.ip}`);
+        if (entry) entry.slot = slot;
+      }
+    }
+  }
+
   function updateGrid(flash) {
     const buckets = occupancy?.buckets || [];
     const toTs = buckets[cursor] || Date.now();
     const changes = [];
+    const flashes = [];
     for (const entry of slotEls.values()) {
-      const row = rowMap.get(entry.ip);
-      const cells = row?.cells || [];
-      const lastBucket = Math.max(0, (occupancy?.buckets?.length || 1) - 1);
-      let v = cells[cursor] ?? 0;
-      // occupancy.cells 的 0=未采集：最新时间片用当前快照补全「已发现但离线」，
-      // 否则这些设备会被误画成灰色未发现。
-      if (v === 0 && cursor === lastBucket && entry.slot.discovered) {
-        v = entry.slot.online ? 1 : 2;
-      }
-      const prev = cursor > 0 ? (cells[cursor - 1] ?? 0) : 0;
+      const cur = resolveCell(entry, cursor);
+      const v = cur.v;
+      const cells = cur.cells;
+      const prev = cursor > 0 ? resolveCell(entry, cursor - 1).v : 0;
       const baseIdx = compareMode === 'start' ? 0 : cursor - 1;
-      let base = compareMode !== 'none' && baseIdx >= 0 ? (cells[baseIdx] ?? 0) : 0;
-      if (base === 0 && baseIdx === lastBucket && entry.slot.discovered) {
-        base = entry.slot.online ? 1 : 2;
-      }
-      const justOn = v === 1 && prev !== 1;
-      const justOff = v === 2 && prev === 1;
+      const base = compareMode !== 'none' && baseIdx >= 0 ? resolveCell(entry, baseIdx).v : 0;
+      // 快照补全的状态并非 occupancy 记录的时间片翻转，不制造闪烁与快讯，
+      // 以免与 bucket_up / bucket_down 和tooltip口径矛盾。
+      const justOn = !cur.patched && v === 1 && prev !== 1;
+      const justOff = !cur.patched && v === 2 && prev === 1;
       const diffUp = compareMode !== 'none' && v === 1 && base !== 1;
       const diffDown = compareMode !== 'none' && v === 2 && base === 1;
       const macChanged = !!entry.slot.recent_mac_change;
       const recentOff = !!entry.slot.recent_offline;
-      const changeIdx = lastChangeIndex(cells, cursor);
-      const when = changeIdx >= 0 ? fmtAgo(buckets[changeIdx], toTs) : '';
+      const info = rowChangeInfo(entry.ip, cells, cursor);
+      const when = info.idx >= 0 ? fmtAgo(buckets[info.idx], toTs) : '';
       const state = v === 1 ? 'on' : v === 2 ? 'off' : 'unknown';
       const quiet = onlyChange && !justOn && !justOff && !diffUp && !diffDown;
+      const host = entry.slot.hostname || entry.slot.mac || '';
       const sig = [state, justOn, justOff, diffUp, diffDown, macChanged, recentOff,
-        showChange ? when : '', entry.slot.hostname || '', quiet].join('|');
+        showChange ? when : '', host, quiet].join('|');
       if (entry.sig !== sig) {
         entry.sig = sig;
         const el = entry.el;
         el.className = `wall-slot ${state}${quiet ? ' quiet' : ''}${diffUp ? ' diff-up' : ''}${diffDown ? ' diff-down' : ''}`;
-        el.querySelector('.host').textContent = entry.slot.hostname || (entry.slot.mac ? entry.slot.mac : '');
+        el.querySelector('.host').textContent = host;
         el.querySelector('.when').textContent = showChange ? (when ? `变动 ${when}` : '') : '';
         const flags = [];
         if (justOn) flags.push('<span class="flag on">↑上线</span>');
@@ -167,13 +203,15 @@
         el.querySelector('.flags').innerHTML = flags.join('');
       }
       if (flash && (justOn || justOff)) {
-        const cls = justOn ? 'flash-on' : 'flash-off';
-        const el = entry.el;
-        el.classList.remove('flash-on', 'flash-off');
-        void el.offsetWidth;
-        el.classList.add(cls);
+        flashes.push({ el: entry.el, cls: justOn ? 'flash-on' : 'flash-off' });
       }
       if (justOn || justOff) changes.push({ ip: entry.ip, kind: justOn ? 'on' : 'off', ts: toTs });
+    }
+    // 批量重放闪烁动画：整页仅触发一次强制同步布局，避免 4096 格逐格 reflow。
+    if (flashes.length) {
+      for (const f of flashes) f.el.classList.remove('flash-on', 'flash-off');
+      void $('wall-groups').offsetWidth;
+      for (const f of flashes) f.el.classList.add(f.cls);
     }
     renderTicker(changes);
   }
@@ -263,13 +301,19 @@
     let diff = 0;
     const baseIdx = compareMode === 'start' ? 0 : cursor - 1;
     if (compareMode !== 'none' && baseIdx >= 0) {
-      for (const row of o.rows || []) {
-        const v = row.cells?.[cursor] ?? 0;
-        const b = row.cells?.[baseIdx] ?? 0;
+      for (const entry of slotEls.values()) {
+        const v = resolveCell(entry, cursor).v;
+        const b = resolveCell(entry, baseIdx).v;
         if (v !== 0 && v !== b) diff++;
       }
     }
-    const volatile = (o.rows || []).filter((r) => countChanges(r.cells || []) > 0).length;
+    const lastBucket = Math.max(0, (o.buckets?.length || 1) - 1);
+    let volatile = 0;
+    for (const entry of slotEls.values()) {
+      if (rowChangeInfo(entry.ip, rowMap.get(entry.ip)?.cells || [], lastBucket).changes > 0) {
+        volatile++;
+      }
+    }
     const macChanged = [...slotEls.values()].filter((e) => e.slot.recent_mac_change).length;
     $('k-cursor').textContent = fmtFull(o.buckets?.[cursor]);
     $('k-context').textContent = `第 ${cursor + 1} / ${o.buckets.length} 片 · ${bucketSecs / 60} 分钟`;
@@ -284,7 +328,13 @@
     $('k-volatile').textContent = volatile;
     $('k-mac').textContent = macChanged;
     $('k-span').textContent = `${(o.buckets || []).length} 个时间片`;
-    $('wall-sub').textContent = `${o.subnet} · 最近 ${rangeMinutes >= 1440 ? rangeMinutes / 1440 + ' 天' : rangeMinutes + ' 分钟'} · ${bucketSecs / 60} 分钟时间片`;
+    // 标题按实际返回的时间片跨度展示，避免 720 桶上限下误报「7 天」。
+    const spanMin = Math.round((o.buckets?.length || 0) * bucketSecs / 60);
+    const spanText = spanMin >= 1440 ? `${spanMin / 1440} 天` : `${spanMin} 分钟`;
+    const clampNote = rangeMinutes > spanMin + bucketSecs / 60
+      ? `（请求 ${rangeMinutes >= 1440 ? rangeMinutes / 1440 + ' 天' : rangeMinutes + ' 分钟'}，受 720 时间片上限约束）`
+      : '';
+    $('wall-sub').textContent = `${o.subnet} · 实际覆盖 ${spanText}${clampNote} · ${bucketSecs / 60} 分钟时间片`;
     $('axis-from').textContent = fmtFull(o.buckets?.[0]);
     $('axis-mid').textContent = fmtFull(o.buckets?.[Math.floor(cursor / 2)]);
     $('axis-to').textContent = fmtFull(o.buckets?.[o.buckets.length - 1]);
@@ -293,12 +343,18 @@
   }
   function renderAll(flash = false) {
     if (!occupancy) return;
+    changeCache.clear();
     rowMap.clear();
     for (const row of occupancy.rows || []) rowMap.set(row.ip, row);
+    syncSlots();
     buildGrid();
     updateGrid(flash);
     renderTrend();
     updateKpis();
+  }
+  function fetchAll() {
+    fetchData();
+    fetchSnapshot();
   }
   function setCursor(value, pause = true) {
     const max = Math.max(0, (occupancy?.buckets?.length || 1) - 1);
@@ -314,8 +370,11 @@
     $('wall-follow').classList.toggle('active', on);
     $('wall-live').classList.toggle('paused', !on && !playing);
     $('wall-live-text').textContent = on ? '跟随当前' : playing ? '轮播中' : '已定格';
+  }
+  // 无人值守大屏的 30 秒周期刷新与跟随/轮播状态解耦：轮播或拖动时间轴后仍持续更新。
+  function startRefresh() {
     clearInterval(refreshTimer);
-    if (on) refreshTimer = setInterval(() => { if (!playing) fetchData(); }, 30_000);
+    refreshTimer = setInterval(() => { if (!playing) fetchAll(); }, 30_000);
   }
   function stopPlay() {
     playing = false;
@@ -374,10 +433,13 @@
     }
   }
   async function fetchSnapshot() {
+    const seq = ++snapSeq;
     try {
       const res = await fetch('/api/snapshot', { cache: 'no-store' });
       if (!res.ok) return;
-      snapshot = await res.json();
+      const data = await res.json();
+      if (seq !== snapSeq) return;
+      snapshot = data;
       const select = $('wall-domain');
       const names = ['all', ...(snapshot.domains || []).map((d) => d.name)];
       if (names.join('\0') !== select.dataset.key) {
@@ -385,21 +447,29 @@
         select.replaceChildren(...names.map((v) => new Option(v === 'all' ? '全部域' : v, v)));
         select.value = domain;
       }
-      gridKey = '';
       renderAll(false);
     } catch (err) { console.error('获取域与槽位信息失败:', err); }
   }
   async function fetchUsage(ip) {
     if (usageCache.has(ip)) return usageCache.get(ip);
-    try {
-      const res = await fetch(`/api/devices/${encodeURIComponent(ip)}/usage?limit=60`, { cache: 'no-store' });
-      const data = res.ok ? await res.json() : { usage: [] };
-      usageCache.set(ip, data.usage || []);
-      return usageCache.get(ip);
-    } catch (_) {
-      usageCache.set(ip, []);
-      return [];
-    }
+    if (usagePending.has(ip)) return usagePending.get(ip);
+    const pending = (async () => {
+      try {
+        const res = await fetch(`/api/devices/${encodeURIComponent(ip)}/usage?limit=60`, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const usage = data.usage || [];
+        usageCache.set(ip, usage);
+        return usage;
+      } catch (_) {
+        // 失败不写入缓存，避免偶发网络错误让明细永久为空。
+        return [];
+      } finally {
+        usagePending.delete(ip);
+      }
+    })();
+    usagePending.set(ip, pending);
+    return pending;
   }
   function showAuth() {
     stopPlay();
@@ -410,16 +480,17 @@
   function showTooltip(event, entry) {
     const tip = $('wall-tooltip');
     const row = rowMap.get(entry.ip);
-    const cells = row?.cells || [];
-    const v = cells[cursor] ?? 0;
+    const cur = resolveCell(entry, cursor);
+    const cells = cur.cells;
+    const v = cur.v;
     const state = v === 1 ? '<span style="color:var(--green)">在线</span>'
       : v === 2 ? '<span style="color:var(--red)">离线</span>' : '未发现';
-    const idx = lastChangeIndex(cells, cursor);
-    const changeAt = idx >= 0 ? fmtFull(occupancy?.buckets?.[idx]) : '所选区间内无变化';
+    const info = rowChangeInfo(entry.ip, cells, cursor);
+    const changeAt = info.idx >= 0 ? fmtFull(occupancy?.buckets?.[info.idx]) : '所选区间内无变化';
     let html = `<h4 class="mono">${esc(entry.ip)} <span style="color:var(--muted);font-size:11px">${esc(entry.domain)}</span></h4>` +
       `<div class="row"><span>当前时间片状态</span><b>${state}（${esc(fmtFull(occupancy?.buckets?.[cursor]))}）</b></div>` +
       `<div class="row"><span>最近变动时间</span><b>${esc(changeAt)}</b></div>` +
-      `<div class="row"><span>区间波动次数 / 在线率</span><b>${countChanges(cells)} 次 / ${occupancyRate(row).toFixed(1)}%</b></div>` +
+      `<div class="row"><span>区间波动次数 / 在线率</span><b>${rowChangeInfo(entry.ip, cells, (occupancy?.buckets?.length || 1) - 1).changes} 次 / ${occupancyRate(row).toFixed(1)}%</b></div>` +
       (entry.slot.mac ? `<div class="row"><span>MAC</span><b class="mono">${esc(entry.slot.mac)}</b></div>` : '') +
       (entry.slot.hostname ? `<div class="row"><span>主机名</span><b>${esc(entry.slot.hostname)}</b></div>` : '') +
       (entry.slot.recent_mac_change ? '<div class="row"><span>48h MAC/设备变化</span><b style="color:var(--violet)">是</b></div>' : '') +
@@ -469,15 +540,14 @@
     $('wall-domain').addEventListener('change', (e) => {
       domain = e.target.value;
       gridKey = '';
-      fetchData();
-      fetchSnapshot();
+      fetchAll();
     });
     $('compare-mode').addEventListener('change', (e) => { compareMode = e.target.value; renderAll(false); });
     $('cell-size').addEventListener('change', (e) => { cellSize = Number(e.target.value); gridKey = ''; renderAll(false); });
     $('show-change').addEventListener('change', (e) => { showChange = e.target.checked; renderAll(false); });
     $('only-change').addEventListener('change', (e) => { onlyChange = e.target.checked; renderAll(false); });
-    $('wall-refresh').addEventListener('click', () => { fetchData(); fetchSnapshot(); });
-    $('wall-follow').addEventListener('click', () => { setFollow(true); stopPlay(); fetchData(); });
+    $('wall-refresh').addEventListener('click', fetchAll);
+    $('wall-follow').addEventListener('click', () => { setFollow(true); stopPlay(); fetchAll(); });
     $('btn-play').addEventListener('click', () => playing ? stopPlay() : startPlay());
     $('btn-next-change').addEventListener('click', () => jumpChange(1));
     $('btn-prev-change').addEventListener('click', () => jumpChange(-1));
@@ -488,7 +558,12 @@
       else document.documentElement.requestFullscreen?.();
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'f' && !e.repeat && !['INPUT', 'SELECT'].includes(document.activeElement?.tagName)) {
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+      const tag = document.activeElement?.tagName;
+      const editing = ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag)
+        || document.activeElement?.isContentEditable;
+      if (editing) return;
+      if (e.key === 'f' && !e.repeat) {
         if (document.fullscreenElement) document.exitFullscreen();
         else document.documentElement.requestFullscreen?.();
       }
@@ -499,10 +574,11 @@
     $('wall-groups').addEventListener('mouseover', (e) => {
       const cell = e.target.closest('.wall-slot');
       if (!cell) return;
-      const entry = slotEls.get(`${cell.dataset.domain || entryDomain(cell)}\0${cell.dataset.ip}`)
-        || [...slotEls.values()].find((s) => s.ip === cell.dataset.ip);
+      const tip = $('wall-tooltip');
+      if (!tip.hidden && tip.dataset.ip === cell.dataset.ip) return;
+      const entry = slotEls.get(`${cell.dataset.domain || entryDomain(cell)}\0${cell.dataset.ip}`);
       if (!entry) return;
-      $('wall-tooltip').dataset.ip = entry.ip;
+      tip.dataset.ip = entry.ip;
       showTooltip(e, entry);
     });
     $('wall-groups').addEventListener('mousemove', (e) => {
@@ -534,6 +610,7 @@
       return;
     }
     setFollow(true);
+    startRefresh();
     await Promise.all([fetchSnapshot(), fetchData()]);
     renderAll(false);
   }

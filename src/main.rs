@@ -34,6 +34,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     fs::create_dir_all(&cfg.data_dir)?;
+    // 单实例门闩：操作系统在进程退出（含崩溃）时自动释放，避免共享数据目录双活写库。
+    let _instance_guard = instance_lock::acquire(&cfg.data_dir)?;
     let db_path = cfg.data_dir.join("lan-watch.db");
     tracing::info!("数据库: {}", db_path.display());
 
@@ -42,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
     let runtime_config = Arc::new(RwLock::new(cfg.clone()));
     let (tx, _) = broadcast::channel(128);
     let shutdown = Arc::new(Notify::new());
-    let (trigger_tx, trigger_rx) = mpsc::unbounded_channel();
+    let (trigger_tx, trigger_rx) = mpsc::channel(1);
 
     let monitor = Arc::new(Monitor::new(
         store,
@@ -90,6 +92,87 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!("服务已退出");
     Ok(())
+}
+
+#[cfg(windows)]
+mod instance_lock {
+    use anyhow::anyhow;
+    use sha2::{Digest, Sha256};
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(attrs: *const u8, owner: i32, name: *const u16) -> *mut u8;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: *mut u8) -> i32;
+    }
+
+    pub struct InstanceGuard(*mut u8);
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn acquire(data_dir: &Path) -> anyhow::Result<InstanceGuard> {
+        let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+        let suffix: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let name = format!("Local\\LANWatch_{suffix}");
+        let wide: Vec<u16> = OsStr::new(&name).encode_wide().chain(Some(0)).collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 1, wide.as_ptr()) };
+        if handle.is_null() || unsafe { GetLastError() } == 183 {
+            if !handle.is_null() {
+                unsafe {
+                    CloseHandle(handle);
+                }
+            }
+            return Err(anyhow!(
+                "数据目录已被另一个 LAN Watch 实例占用: {}",
+                data_dir.display()
+            ));
+        }
+        Ok(InstanceGuard(handle))
+    }
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+mod instance_lock {
+    use anyhow::anyhow;
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+
+    pub struct InstanceGuard(std::fs::File);
+
+    pub fn acquire(data_dir: &Path) -> anyhow::Result<InstanceGuard> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(data_dir.join(".instance.lock"))?;
+        let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if ret != 0 {
+            return Err(anyhow!(
+                "数据目录已被另一个 LAN Watch 实例占用: {}",
+                data_dir.display()
+            ));
+        }
+        Ok(InstanceGuard(file))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+mod instance_lock {
+    use std::path::Path;
+    pub struct InstanceGuard;
+    pub fn acquire(_data_dir: &Path) -> anyhow::Result<InstanceGuard> {
+        Ok(InstanceGuard)
+    }
 }
 
 async fn shutdown_signal(shutdown: Arc<Notify>) {

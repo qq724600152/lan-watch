@@ -28,6 +28,40 @@ const MAX_LOGIN_FAILURES: u32 = 5;
 const LOGIN_LOCKOUT: Duration = Duration::from_secs(60);
 /// 内存中的失败计数条目上限，防止未鉴权登录请求无界增长导致 OOM。
 const MAX_FAILURE_GATES: usize = 4096;
+/// 会话时钟单次允许的最大前跳步长（5 分钟）。
+const MAX_CLOCK_STEP_MS: i64 = 300_000;
+/// 全局同时在途的 Argon2 计算上限，防止大量不同用户名打满 CPU。
+const MAX_CONCURRENT_HASHES: usize = 2;
+
+struct HashLimiter {
+    active: Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+struct HashPermit(Arc<HashLimiter>);
+
+impl Drop for HashPermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.active.lock() {
+            *active = active.saturating_sub(1);
+            self.0.ready.notify_one();
+        }
+    }
+}
+
+impl HashLimiter {
+    fn acquire(self: &Arc<Self>) -> HashPermit {
+        let mut active = self.active.lock().unwrap_or_else(|err| err.into_inner());
+        while *active >= MAX_CONCURRENT_HASHES {
+            active = self
+                .ready
+                .wait(active)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+        *active += 1;
+        HashPermit(self.clone())
+    }
+}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -88,8 +122,12 @@ pub struct Auth {
     conn: Arc<Mutex<Connection>>,
     dummy_hash: String,
     last_cleanup: Arc<AtomicI64>,
+    /// 会话单调时钟与上墙上钟观测值，防止校时导致会话集体失效或异常延期。
+    last_ts: Arc<AtomicI64>,
+    last_wall_ms: Arc<AtomicI64>,
     /// 登录失败计数（仅内存，不落库）：账号 -> 单账号门闩；条目数有上限。
     failures: Arc<Mutex<HashMap<String, Arc<Mutex<LoginGate>>>>>,
+    hash_gate: Arc<HashLimiter>,
 }
 
 impl Auth {
@@ -127,14 +165,38 @@ impl Auth {
             .hash_password(b"dummy-password-for-timing-equalization", &salt)
             .map_err(|err| anyhow::anyhow!("初始化口令校验器失败: {err}"))?
             .to_string();
+        let max_session_ts: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(expires_at), 0) FROM sessions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
         let auth = Self {
             conn: Arc::new(Mutex::new(conn)),
             dummy_hash,
             last_cleanup: Arc::new(AtomicI64::new(0)),
+            last_ts: Arc::new(AtomicI64::new(max_session_ts)),
+            last_wall_ms: Arc::new(AtomicI64::new(now_ms())),
             failures: Arc::new(Mutex::new(HashMap::new())),
+            hash_gate: Arc::new(HashLimiter {
+                active: Mutex::new(0),
+                ready: std::sync::Condvar::new(),
+            }),
         };
-        auth.cleanup_sessions(now_ms())?;
+        let now = auth.now_monotonic();
+        auth.cleanup_sessions(now)?;
         Ok(auth)
+    }
+
+    /// 会话时间戳单调递增且限制前跳步长，避免系统校时让会话失效或异常延期。
+    pub fn now_monotonic(&self) -> i64 {
+        let prev_wall = self.last_wall_ms.fetch_max(now_ms(), Ordering::SeqCst);
+        let ceiling = prev_wall.saturating_add(MAX_CLOCK_STEP_MS);
+        let bounded = now_ms().min(ceiling);
+        self.last_ts
+            .fetch_max(bounded, Ordering::SeqCst)
+            .max(bounded)
     }
 
     pub fn needs_setup(&self) -> anyhow::Result<bool> {
@@ -162,7 +224,7 @@ impl Auth {
         let Some(token) = cookie_token(headers) else {
             return Ok(None);
         };
-        let now = now_ms();
+        let now = self.now_monotonic();
         let hash = token_sha256(&token);
         let conn = self
             .conn
@@ -182,11 +244,12 @@ impl Auth {
             conn.execute("DELETE FROM sessions WHERE token_hash = ?1", params![hash])?;
             return Ok(None);
         }
-        // 滑动续期：每分钟最多刷新一次，避免高频请求反复写库。
+        // 滑动续期：单条条件 UPDATE 在持有认证库锁时原子完成，避免 SELECT→UPDATE 竞态。
         if now - last_seen_at >= CLEANUP_INTERVAL_MS {
             let new_expires = now + SESSION_TTL_MS;
             conn.execute(
-                "UPDATE sessions SET last_seen_at = ?2, expires_at = ?3 WHERE token_hash = ?1",
+                "UPDATE sessions SET last_seen_at = ?2, expires_at = ?3 \
+                 WHERE token_hash = ?1 AND last_seen_at < ?2",
                 params![hash, now, new_expires],
             )?;
             drop(conn);
@@ -212,8 +275,9 @@ impl Auth {
         }
         // Argon2 在锁外计算，避免首次安装阻塞所有鉴权检查；
         // 插入前在锁内复查 COUNT，保留并发 setup 的原子性。
+        let _permit = self.hash_gate.acquire();
         let hash = hash_password(password)?;
-        let now = now_ms();
+        let now = self.now_monotonic();
         let conn = self
             .conn
             .lock()
@@ -278,7 +342,7 @@ impl Auth {
         if user.len() > MAX_USERNAME_LEN || password.len() > MAX_PASSWORD_LEN {
             return Err(AuthError::Invalid("账号或密码过长".into()));
         }
-        let now = now_ms();
+        let now = self.now_monotonic();
         let gate = self.gate_for(user)?;
         // 单账号门闩覆盖「检查锁定 -> 读哈希 -> Argon2 校验 -> 更新计数」，
         // 消除并发请求绕过 5 次/分钟限速的 TOCTOU；认证库锁在查询后立即释放。
@@ -307,7 +371,10 @@ impl Auth {
             .optional()?
         };
         let hash = stored.as_deref().unwrap_or(&self.dummy_hash);
-        let ok = verify_password(password, hash)?;
+        let ok = {
+            let _permit = self.hash_gate.acquire();
+            verify_password(password, hash)?
+        };
         if !ok || stored.is_none() {
             state.failures = state.failures.saturating_add(1);
             state.last_failure = Some(Instant::now());

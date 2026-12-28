@@ -52,8 +52,12 @@ impl ProbeSettings {
     }
 }
 
+/// 全局在途 TCP 连接上限，防止 concurrency × ports 耗尽文件描述符。
+const MAX_TCP_INFLIGHT: usize = 512;
+
 pub struct Prober {
     icmp_client: Option<Client>,
+    tcp_gate: Arc<Semaphore>,
 }
 
 impl Prober {
@@ -68,7 +72,10 @@ impl Prober {
                 None
             }
         };
-        Self { icmp_client }
+        Self {
+            icmp_client,
+            tcp_gate: Arc::new(Semaphore::new(MAX_TCP_INFLIGHT)),
+        }
     }
 
     pub fn icmp_capable(&self) -> bool {
@@ -141,10 +148,15 @@ impl Prober {
             }
         };
 
+        let gate = self.tcp_gate.clone();
         let tcp_future = async {
             if !settings.enable_tcp || settings.ports.is_empty() {
                 return (None, Vec::new());
             }
+            // 全局门闩限制在途 TCP 连接数，避免高 concurrency × 多端口时 EMFILE 误判离线。
+            let Ok(_permit) = gate.acquire().await else {
+                return (None, Vec::new());
+            };
             let probes = settings.ports.iter().map(|port| {
                 let addr = SocketAddr::new(ip, *port);
                 async move {
