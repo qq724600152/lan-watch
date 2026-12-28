@@ -5,43 +5,31 @@
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   })[c]);
   const num = (v, f = 0) => Number.isFinite(Number(v)) ? Number(v) : f;
-  const COLORS = { 0: '#232e46', 1: '#2fe0a6', 2: '#ff6b7a' };
-  const LABEL_W = 176;
-  const HEADER_H = 34;
 
   let occupancy = null;
   let snapshot = null;
   let domain = 'all';
   let rangeMinutes = 1440;
   let bucketSecs = 1800;
-  let sortMode = 'volatile';
-  let foldStable = true;
-  let foldDomain = true;
+  let compareMode = 'prev';
+  let cellSize = 86;
+  let showChange = true;
+  let onlyChange = false;
   let cursor = 0;
   let playing = false;
   let playTimer = null;
   let follow = true;
   let refreshTimer = null;
   let reqSeq = 0;
-  let rowH = 18;
-  let scrollRow = 0;
-  let viewRows = [];
-  let hitRows = [];
-  let badgeWidth = 0;
-  let cellWidth = 0;
-  let matrixDirty = true;
-  let lastHover = null;
-  const collapsedGroups = new Set();
-  const expandedStable = new Set();
-  const offCanvas = document.createElement('canvas');
-  const offCtx = offCanvas.getContext('2d');
-  const canvas = $('matrix-canvas');
-  const ctx = canvas.getContext('2d');
+  let gridKey = '';
+  const slotEls = new Map();
+  const rowMap = new Map();
+  const usageCache = new Map();
   const trendCanvas = $('trend-canvas');
   const trendCtx = trendCanvas.getContext('2d');
 
   function fmtTime(ts) {
-    if (!ts) return '--';
+    if (!ts) return '--:--';
     const d = new Date(ts);
     const p = (n) => String(n).padStart(2, '0');
     return `${p(d.getHours())}:${p(d.getMinutes())}`;
@@ -52,182 +40,157 @@
     const p = (n) => String(n).padStart(2, '0');
     return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
+  function fmtAgo(fromTs, toTs) {
+    const diff = Math.max(0, num(toTs) - num(fromTs));
+    if (diff < 60_000) return '刚刚';
+    const m = Math.floor(diff / 60_000);
+    if (m < 60) return `${m}m前`;
+    const h = Math.floor(m / 60);
+    if (h < 48) return `${h}h前`;
+    return `${Math.floor(h / 24)}d前`;
+  }
   function ipKey(ip) {
     const p = String(ip || '').split('.');
     return p.length === 4 && p.every((x) => /^\d{1,3}$/.test(x))
       ? p.map((x) => String(Number(x)).padStart(3, '0')).join('.')
       : String(ip || '');
   }
-  function domainOf(ip) {
-    for (const d of snapshot?.domains || []) {
-      if ((d.ips || []).includes(ip)) return d.name;
-    }
-    return '其他网段';
+  // 0→1（首次出现/上线）、1→0（离线/消失）、1↔2 均计为变动；0→0 不算。
+  function isChange(prev, cur) {
+    return cur !== prev && (cur !== 0 || prev !== 0);
   }
-  function rowStats(row) {
-    const cells = row.cells || [];
-    let changes = 0;
-    let known = 0;
-    for (let i = 0; i < cells.length; i++) {
-      if (cells[i] === 0) continue;
-      known++;
-      if (i > 0 && cells[i - 1] !== 0 && cells[i] !== cells[i - 1]) changes++;
+  function countChanges(cells) {
+    let n = 0;
+    for (let i = 1; i < cells.length; i++) {
+      if (isChange(cells[i - 1], cells[i])) n++;
     }
-    const stable = changes === 0
-      ? (known === 0 ? 'unknown' : cells.some((c) => c === 1) ? 'online' : 'offline')
-      : null;
-    return { changes, known, stable };
+    return n;
   }
-
-  function buildViewRows() {
-    const rows = [...(occupancy?.rows || [])];
-    const stats = new Map(rows.map((r) => [r.ip, rowStats(r)]));
-    rows.sort((a, b) => {
-      if (sortMode === 'ip') return ipKey(a.ip).localeCompare(ipKey(b.ip));
-      if (sortMode === 'rate') {
-        const ra = occupancyRate(a), rb = occupancyRate(b);
-        return ra - rb || ipKey(a.ip).localeCompare(ipKey(b.ip));
-      }
-      return (stats.get(b.ip).changes - stats.get(a.ip).changes)
-        || ipKey(a.ip).localeCompare(ipKey(b.ip));
-    });
-    const out = [];
-    const groups = new Map();
-    if (foldDomain && domain === 'all' && snapshot?.domains?.length) {
-      for (const r of rows) {
-        const name = domainOf(r.ip);
-        if (!groups.has(name)) groups.set(name, []);
-        groups.get(name).push(r);
-      }
-    } else {
-      groups.set(domain === 'all' ? '全部 IP' : domain, rows);
+  function lastChangeIndex(cells, upTo) {
+    for (let i = Math.min(upTo, cells.length - 1); i >= 1; i--) {
+      if (isChange(cells[i - 1], cells[i])) return i;
     }
-    for (const [name, list] of groups) {
-      const volatile = list.filter((r) => !stats.get(r.ip).stable);
-      const stable = list.filter((r) => stats.get(r.ip).stable);
-      if (foldDomain && domain === 'all' && snapshot?.domains?.length) {
-        const closed = collapsedGroups.has(name);
-        out.push({ type: 'group', name, count: list.length, volatile: volatile.length, closed });
-        if (closed) continue;
-      }
-      if (foldStable && stable.length) {
-        const key = `${name}|stable`;
-        const expanded = expandedStable.has(key);
-        const on = stable.filter((r) => stats.get(r.ip).stable === 'online').length;
-        const off = stable.filter((r) => stats.get(r.ip).stable === 'offline').length;
-        out.push({ type: 'stable', key, name, count: stable.length, on, off, none: stable.length - on - off, expanded });
-        if (expanded) for (const r of stable) out.push({ type: 'ip', row: r, stat: stats.get(r.ip) });
-      } else {
-        for (const r of stable) out.push({ type: 'ip', row: r, stat: stats.get(r.ip) });
-      }
-      for (const r of volatile) out.push({ type: 'ip', row: r, stat: stats.get(r.ip) });
-    }
-    viewRows = out;
-    matrixDirty = true;
+    return -1;
   }
   function occupancyRate(row) {
     return row?.known_buckets ? (row.online_buckets / row.known_buckets) * 100 : 0;
   }
 
-  function syncMatrixSize() {
-    const rect = $('matrix-wrap').getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(100, Math.floor(rect.width));
-    const h = Math.max(100, Math.floor(rect.height));
-    canvas.width = Math.floor(w * dpr);
-    canvas.height = Math.floor(h * dpr);
-    offCanvas.width = canvas.width;
-    offCanvas.height = canvas.height;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    badgeWidth = Math.max(0, h - HEADER_H - 8);
-    const buckets = (occupancy?.buckets || []).length;
-    cellWidth = Math.max(1, (w - LABEL_W - 14) / Math.max(1, buckets));
-    const maxScroll = Math.max(0, viewRows.length - Math.floor((h - HEADER_H) / rowH));
-    scrollRow = Math.min(scrollRow, maxScroll);
-    matrixDirty = true;
-    drawMatrix();
-  }
-  function drawStaticMatrix() {
-    const w = canvas.width / (ctx.getTransform().a || 1);
-    const h = canvas.height / (ctx.getTransform().d || 1);
-    offCtx.fillStyle = '#0d1424';
-    offCtx.fillRect(0, 0, w, h);
-    const buckets = (occupancy?.labels || []).length;
-    const labels = occupancy?.labels || [];
-    const step = Math.max(1, Math.ceil(1 / Math.max(cellWidth, 0.001) / 4));
-    // 时间刻度
-    offCtx.fillStyle = '#8c9ab4';
-    offCtx.font = '11px ui-monospace, Consolas, monospace';
-    offCtx.textBaseline = 'middle';
-    for (let i = 0; i < buckets; i += step) {
-      const x = LABEL_W + i * cellWidth;
-      if (x > w - 40) break;
-      offCtx.fillText(fmtTime(occupancy.buckets[i]), x, HEADER_H / 2);
+  function buildGrid() {
+    const groupsEl = $('wall-groups');
+    const domains = (snapshot?.domains || []).filter((d) => domain === 'all' || d.name === domain);
+    const key = `${domains.map((d) => d.name).join('|')}|${cellSize}`;
+    if (key === gridKey) return;
+    gridKey = key;
+    slotEls.clear();
+    groupsEl.replaceChildren();
+    if (!domains.length) {
+      groupsEl.innerHTML = '<div class="wall-empty">尚未配置扫描网段，请先在「参数设置」填写 CIDR。</div>';
+      return;
     }
-    offCtx.fillStyle = '#26314a';
-    offCtx.fillRect(0, HEADER_H - 1, w, 1);
-    offCtx.fillRect(LABEL_W - 1, 0, 1, h);
-    hitRows = [];
-    const visibleCount = Math.ceil((h - HEADER_H) / rowH) + 1;
-    for (let vi = 0; vi < visibleCount; vi++) {
-      const idx = scrollRow + vi;
-      const item = viewRows[idx];
-      if (!item) break;
-      const y = HEADER_H + vi * rowH;
-      hitRows.push({ ...item, idx, y, h: rowH });
-      if (item.type === 'group') {
-        offCtx.fillStyle = '#1b2540';
-        offCtx.fillRect(0, y, w, rowH);
-        offCtx.fillStyle = '#c3cee0';
-        offCtx.font = 'bold 12px system-ui, sans-serif';
-        offCtx.fillText(`${item.closed ? '▸' : '▾'} ${item.name}  (${item.count} IP · 波动 ${item.volatile})`, 10, y + rowH / 2);
-      } else if (item.type === 'stable') {
-        offCtx.fillStyle = 'rgba(255,190,92,.08)';
-        offCtx.fillRect(0, y, w, rowH);
-        offCtx.fillStyle = '#ffbe5c';
-        offCtx.font = '12px system-ui, sans-serif';
-        offCtx.fillText(`${item.expanded ? '▾' : '▸'} 稳定 IP ${item.count} 台（在线 ${item.on} / 离线 ${item.off} / 无数据 ${item.none}）· 点击${item.expanded ? '收起' : '展开'}`, 10, y + rowH / 2);
-      } else {
-        offCtx.fillStyle = vi % 2 ? '#10182b' : '#0d1424';
-        offCtx.fillRect(0, y, w, rowH);
-        offCtx.fillStyle = '#c3cee0';
-        offCtx.font = '11px ui-monospace, Consolas, monospace';
-        const cell = item.row;
-        offCtx.fillText(cell.ip, 10, y + rowH / 2);
-        const gap = rowH >= 18 ? 1 : 0;
-        const bh = Math.max(2, rowH - gap * 2);
-        for (let i = 0; i < buckets; i++) {
-          const v = cell.cells?.[i] ?? 0;
-          offCtx.fillStyle = COLORS[v] || COLORS[0];
-          offCtx.fillRect(LABEL_W + i * cellWidth + gap * .5, y + gap, Math.max(1, cellWidth - gap), bh);
-        }
+    for (const d of domains) {
+      const section = document.createElement('div');
+      section.className = 'wall-group';
+      const head = document.createElement('div');
+      head.className = 'wall-group-head';
+      const name = document.createElement('span');
+      name.textContent = d.name;
+      const sub = document.createElement('span');
+      sub.className = 'sub';
+      sub.textContent = `${(d.slots || []).length} 个 IP · 在线 ${d.stats?.online ?? 0} / 离线 ${d.stats?.offline ?? 0}`;
+      head.append(name, sub);
+      const cells = document.createElement('div');
+      cells.className = 'wall-cells';
+      cells.style.setProperty('--cell', `${cellSize}px`);
+      for (const slot of d.slots || []) {
+        const el = document.createElement('div');
+        el.className = 'wall-slot unknown';
+        el.dataset.ip = slot.ip;
+        el.dataset.domain = d.name;
+        el.innerHTML = `<div class="ip mono">${esc(slot.ip.split('.').pop())}</div>` +
+          `<div class="host"></div><div class="meta"><span class="when"></span><span class="flags"></span></div>`;
+        cells.appendChild(el);
+        slotEls.set(`${d.name}\0${slot.ip}`, { el, ip: slot.ip, domain: d.name, slot, sig: '' });
       }
+      section.append(head, cells);
+      groupsEl.appendChild(section);
     }
-    matrixDirty = false;
+    // 同步当前域数据到各格子（槽位来自最新快照，历史状态来自 occupancy）
+    updateGrid(false);
   }
-  function drawMatrix() {
-    if (matrixDirty) drawStaticMatrix();
-    const w = canvas.width / (ctx.getTransform().a || 1);
-    const h = canvas.height / (ctx.getTransform().d || 1);
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(offCanvas, 0, 0, w, h);
-    const x = LABEL_W + cursor * cellWidth;
-    ctx.fillStyle = 'rgba(64,201,255,.14)';
-    ctx.fillRect(x, HEADER_H, Math.max(2, cellWidth), h - HEADER_H);
-    ctx.fillStyle = '#40c9ff';
-    ctx.fillRect(x, 0, Math.max(2, cellWidth), HEADER_H);
-    ctx.fillRect(x, HEADER_H, 2, h - HEADER_H);
-    // 滚动条
-    const track = $('matrix-scroll');
-    const thumb = $('matrix-thumb');
-    const maxScroll = Math.max(1, viewRows.length - Math.floor((h - HEADER_H) / rowH));
-    const ratio = (h - HEADER_H) / Math.max(1, viewRows.length * rowH);
-    track.hidden = ratio >= 1;
-    thumb.style.height = `${Math.max(20, badgeWidth * ratio)}px`;
-    thumb.style.top = `${(scrollRow / maxScroll) * Math.max(0, badgeWidth - Math.max(20, badgeWidth * ratio))}px`;
+
+  function updateGrid(flash) {
+    const buckets = occupancy?.buckets || [];
+    const toTs = buckets[cursor] || Date.now();
+    const changes = [];
+    for (const entry of slotEls.values()) {
+      const row = rowMap.get(entry.ip);
+      const cells = row?.cells || [];
+      const lastBucket = Math.max(0, (occupancy?.buckets?.length || 1) - 1);
+      let v = cells[cursor] ?? 0;
+      // occupancy.cells 的 0=未采集：最新时间片用当前快照补全「已发现但离线」，
+      // 否则这些设备会被误画成灰色未发现。
+      if (v === 0 && cursor === lastBucket && entry.slot.discovered) {
+        v = entry.slot.online ? 1 : 2;
+      }
+      const prev = cursor > 0 ? (cells[cursor - 1] ?? 0) : 0;
+      const baseIdx = compareMode === 'start' ? 0 : cursor - 1;
+      let base = compareMode !== 'none' && baseIdx >= 0 ? (cells[baseIdx] ?? 0) : 0;
+      if (base === 0 && baseIdx === lastBucket && entry.slot.discovered) {
+        base = entry.slot.online ? 1 : 2;
+      }
+      const justOn = v === 1 && prev !== 1;
+      const justOff = v === 2 && prev === 1;
+      const diffUp = compareMode !== 'none' && v === 1 && base !== 1;
+      const diffDown = compareMode !== 'none' && v === 2 && base === 1;
+      const macChanged = !!entry.slot.recent_mac_change;
+      const recentOff = !!entry.slot.recent_offline;
+      const changeIdx = lastChangeIndex(cells, cursor);
+      const when = changeIdx >= 0 ? fmtAgo(buckets[changeIdx], toTs) : '';
+      const state = v === 1 ? 'on' : v === 2 ? 'off' : 'unknown';
+      const quiet = onlyChange && !justOn && !justOff && !diffUp && !diffDown;
+      const sig = [state, justOn, justOff, diffUp, diffDown, macChanged, recentOff,
+        showChange ? when : '', entry.slot.hostname || '', quiet].join('|');
+      if (entry.sig !== sig) {
+        entry.sig = sig;
+        const el = entry.el;
+        el.className = `wall-slot ${state}${quiet ? ' quiet' : ''}${diffUp ? ' diff-up' : ''}${diffDown ? ' diff-down' : ''}`;
+        el.querySelector('.host').textContent = entry.slot.hostname || (entry.slot.mac ? entry.slot.mac : '');
+        el.querySelector('.when').textContent = showChange ? (when ? `变动 ${when}` : '') : '';
+        const flags = [];
+        if (justOn) flags.push('<span class="flag on">↑上线</span>');
+        if (justOff) flags.push('<span class="flag off">↓掉线</span>');
+        if (macChanged) flags.push('<span class="flag mac">MAC变</span>');
+        if (recentOff && !justOff) flags.push('<span class="flag recent-off">刚离线</span>');
+        if (!justOn && !justOff && diffUp) flags.push('<span class="flag diff-up">较基准↑</span>');
+        if (!justOn && !justOff && diffDown) flags.push('<span class="flag diff-down">较基准↓</span>');
+        el.querySelector('.flags').innerHTML = flags.join('');
+      }
+      if (flash && (justOn || justOff)) {
+        const cls = justOn ? 'flash-on' : 'flash-off';
+        const el = entry.el;
+        el.classList.remove('flash-on', 'flash-off');
+        void el.offsetWidth;
+        el.classList.add(cls);
+      }
+      if (justOn || justOff) changes.push({ ip: entry.ip, kind: justOn ? 'on' : 'off', ts: toTs });
+    }
+    renderTicker(changes);
   }
-  function drawTrend() {
+
+  function renderTicker(changes) {
+    const box = $('change-ticker');
+    const label = compareMode === 'start' ? '区间起点' : '上一时间片';
+    const parts = [`<span class="tick">时间片 ${esc(fmtFull(occupancy?.buckets?.[cursor]))}</span>`];
+    for (const c of changes.slice(0, 8)) {
+      parts.push(`<span class="tick ${c.kind}"><b class="mono">${esc(c.ip)}</b> ${c.kind === 'on' ? '↑ 上线' : '↓ 掉线'}</span>`);
+    }
+    if (changes.length > 8) parts.push(`<span class="tick">…另有 ${changes.length - 8} 台</span>`);
+    if (!changes.length) parts.push(`<span class="tick">本时间片无状态变化 · 对比基准：${label}</span>`);
+    box.innerHTML = parts.join('');
+  }
+
+  function renderTrend() {
     const rect = trendCanvas.getBoundingClientRect();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(100, Math.floor(rect.width));
@@ -241,18 +204,32 @@
     trendCtx.fillStyle = '#0d1424';
     trendCtx.fillRect(0, 0, w, h);
     const data = occupancy?.bucket_online || [];
+    const ups = occupancy?.bucket_up || [];
+    const downs = occupancy?.bucket_down || [];
     if (!data.length) return;
     const max = Math.max(1, ...data);
-    const pad = 10;
+    const maxChange = Math.max(1, ...ups, ...downs);
+    const pad = 8;
     const sx = (i) => pad + (i / Math.max(1, data.length - 1)) * (w - pad * 2);
-    const sy = (v) => h - pad - (v / max) * (h - pad * 2);
-    trendCtx.strokeStyle = 'rgba(51,64,92,.5)';
-    trendCtx.beginPath(); trendCtx.moveTo(pad, sy(max)); trendCtx.lineTo(w - pad, sy(max)); trendCtx.stroke();
-    trendCtx.fillStyle = 'rgba(64,201,255,.18)';
+    const sy = (v) => h - pad - 18 - (v / max) * (h - pad * 2 - 18);
+    // 上下线变化柱（底部）
+    const bw = Math.max(1.5, (w - pad * 2) / data.length * .55);
+    for (let i = 0; i < data.length; i++) {
+      const x = sx(i);
+      if (ups[i]) {
+        trendCtx.fillStyle = 'rgba(47,224,166,.75)';
+        trendCtx.fillRect(x - bw / 2, h - pad - (ups[i] / maxChange) * 14, bw, (ups[i] / maxChange) * 14);
+      }
+      if (downs[i]) {
+        trendCtx.fillStyle = 'rgba(255,107,122,.75)';
+        trendCtx.fillRect(x + bw / 2, h - pad - (downs[i] / maxChange) * 14, bw, (downs[i] / maxChange) * 14);
+      }
+    }
+    trendCtx.fillStyle = 'rgba(64,201,255,.16)';
     trendCtx.beginPath();
-    trendCtx.moveTo(sx(0), h - pad);
+    trendCtx.moveTo(sx(0), h - pad - 16);
     data.forEach((v, i) => trendCtx.lineTo(sx(i), sy(v)));
-    trendCtx.lineTo(sx(data.length - 1), h - pad);
+    trendCtx.lineTo(sx(data.length - 1), h - pad - 16);
     trendCtx.closePath(); trendCtx.fill();
     trendCtx.strokeStyle = '#40c9ff';
     trendCtx.lineWidth = 2;
@@ -266,42 +243,61 @@
     trendCtx.fillStyle = '#ffbe5c';
     trendCtx.beginPath(); trendCtx.arc(cx, sy(data[cursor] || 0), 4, 0, Math.PI * 2); trendCtx.fill();
     $('t-cursor-label').textContent = fmtFull(occupancy.buckets?.[cursor]);
-    const ups = occupancy.bucket_up || [], downs = occupancy.bucket_down || [];
-    $('t-change-summary').textContent = `本桶 ↑${ups[cursor] ?? 0} ↓${downs[cursor] ?? 0} · 区间共有 ${ups.reduce((a, b) => a + b, 0) + downs.reduce((a, b) => a + b, 0)} 次状态变化`;
+    const totalChanges = ups.reduce((a, b) => a + b, 0) + downs.reduce((a, b) => a + b, 0);
+    $('t-change-summary').textContent = `本片 ↑${ups[cursor] ?? 0} ↓${downs[cursor] ?? 0} · 区间共 ${totalChanges} 次状态变化`;
   }
+
   function updateKpis() {
     const o = occupancy;
     if (!o) return;
-    const on = num(o.bucket_online?.[cursor]);
-    const off = num(o.bucket_offline?.[cursor]);
-    const total = (o.summary?.ip_count ?? on + off);
+    // KPI 与可见格子严格一致：0=未采集始终显示灰，已发现离线显示红。
+    let on = 0, off = 0, unknown = 0;
+    for (const entry of slotEls.values()) {
+      const cls = entry.el.className;
+      if (cls.includes('wall-slot on')) on++;
+      else if (cls.includes('wall-slot off')) off++;
+      else unknown++;
+    }
+    const total = slotEls.size || o.summary?.ip_count || 0;
+    const ups = o.bucket_up || [], downs = o.bucket_down || [];
+    let diff = 0;
+    const baseIdx = compareMode === 'start' ? 0 : cursor - 1;
+    if (compareMode !== 'none' && baseIdx >= 0) {
+      for (const row of o.rows || []) {
+        const v = row.cells?.[cursor] ?? 0;
+        const b = row.cells?.[baseIdx] ?? 0;
+        if (v !== 0 && v !== b) diff++;
+      }
+    }
+    const volatile = (o.rows || []).filter((r) => countChanges(r.cells || []) > 0).length;
+    const macChanged = [...slotEls.values()].filter((e) => e.slot.recent_mac_change).length;
     $('k-cursor').textContent = fmtFull(o.buckets?.[cursor]);
-    $('k-window').textContent = `${rangeMinutes} 分钟范围 · ${bucketSecs / 60} 分钟桶`;
+    $('k-context').textContent = `第 ${cursor + 1} / ${o.buckets.length} 片 · ${bucketSecs / 60} 分钟`;
     $('k-online').textContent = on;
-    $('k-total').textContent = `共 ${total} 台`;
     $('k-offline').textContent = off;
-    $('k-rate').textContent = `可用率 ${total ? ((on / total) * 100).toFixed(1) : '0.0'}%`;
-    $('k-changes').textContent = `${num(o.bucket_up?.[cursor])} / ${num(o.bucket_down?.[cursor])}`;
-    const ups = (o.bucket_up || []).reduce((a, b) => a + b, 0);
-    const downs = (o.bucket_down || []).reduce((a, b) => a + b, 0);
-    $('k-cum').textContent = `区间累计 ↑${ups} ↓${downs}`;
-    const rows = o.rows || [];
-    const volatile = rows.filter((r) => rowStats(r).changes > 0).length;
+    $('k-total').textContent = `共 ${total} 个 IP（未发现 ${unknown}）· 可用率 ${total ? ((on / total) * 100).toFixed(1) : '0.0'}%`;
+    $('k-up').textContent = num(ups[cursor]);
+    $('k-down').textContent = num(downs[cursor]);
+    $('k-cum').textContent = `区间累计 ↑${ups.reduce((a, b) => a + b, 0)} ↓${downs.reduce((a, b) => a + b, 0)}`;
+    $('k-diff').textContent = compareMode === 'none' ? '--' : `${diff} 个 IP`;
+    $('k-diff-label').textContent = compareMode === 'start' ? '与区间起点相比' : compareMode === 'prev' ? '与上一时间片相比' : '未启用对比';
     $('k-volatile').textContent = volatile;
-    $('k-stable').textContent = `稳定 ${rows.length - volatile} 台`;
-    $('wall-sub').textContent = `${o.subnet} · 最近 ${rangeMinutes >= 1440 ? rangeMinutes / 1440 + ' 天' : rangeMinutes + ' 分钟'} · ${bucketSecs / 60} 分钟桶`;
+    $('k-mac').textContent = macChanged;
+    $('k-span').textContent = `${(o.buckets || []).length} 个时间片`;
+    $('wall-sub').textContent = `${o.subnet} · 最近 ${rangeMinutes >= 1440 ? rangeMinutes / 1440 + ' 天' : rangeMinutes + ' 分钟'} · ${bucketSecs / 60} 分钟时间片`;
     $('axis-from').textContent = fmtFull(o.buckets?.[0]);
     $('axis-mid').textContent = fmtFull(o.buckets?.[Math.floor(cursor / 2)]);
     $('axis-to').textContent = fmtFull(o.buckets?.[o.buckets.length - 1]);
     $('time-slider').max = String(Math.max(0, o.buckets.length - 1));
     $('time-slider').value = String(cursor);
-    $('expanded-hint').textContent = `显示 ${viewRows.filter((r) => r.type === 'ip').length} / ${rows.length} 个 IP · ${o.buckets.length} 个时间桶`;
   }
-  function renderAll() {
+  function renderAll(flash = false) {
     if (!occupancy) return;
-    buildViewRows();
-    drawMatrix();
-    drawTrend();
+    rowMap.clear();
+    for (const row of occupancy.rows || []) rowMap.set(row.ip, row);
+    buildGrid();
+    updateGrid(flash);
+    renderTrend();
     updateKpis();
   }
   function setCursor(value, pause = true) {
@@ -309,15 +305,15 @@
     cursor = Math.max(0, Math.min(max, value));
     if (pause && playing) stopPlay();
     if (pause && follow) setFollow(false);
-    drawMatrix();
-    drawTrend();
+    updateGrid(true);
+    renderTrend();
     updateKpis();
   }
   function setFollow(on) {
     follow = on;
     $('wall-follow').classList.toggle('active', on);
     $('wall-live').classList.toggle('paused', !on && !playing);
-    $('wall-live-text').textContent = on ? '跟随当前' : playing ? '回放中' : '已定格';
+    $('wall-live-text').textContent = on ? '跟随当前' : playing ? '轮播中' : '已定格';
     clearInterval(refreshTimer);
     if (on) refreshTimer = setInterval(() => { if (!playing) fetchData(); }, 30_000);
   }
@@ -325,7 +321,7 @@
     playing = false;
     clearInterval(playTimer);
     playTimer = null;
-    $('btn-play').textContent = '▶ 播放';
+    $('btn-play').textContent = '▶ 轮播';
     $('wall-live').classList.remove('paused');
     $('wall-live-text').textContent = follow ? '跟随当前' : '已定格';
   }
@@ -336,16 +332,15 @@
     setFollow(false);
     $('btn-play').textContent = '⏸ 暂停';
     $('wall-live').classList.add('paused');
-    $('wall-live-text').textContent = '回放中';
-    const speed = num($('play-speed').value, 250);
+    $('wall-live-text').textContent = '轮播中';
+    const speed = num($('play-speed').value, 400);
     clearInterval(playTimer);
     playTimer = setInterval(() => {
-      if (cursor >= occupancy.buckets.length - 1) {
-        stopPlay();
-        return;
-      }
+      if (cursor >= occupancy.buckets.length - 1) { stopPlay(); return; }
       cursor++;
-      drawMatrix(); drawTrend(); updateKpis();
+      updateGrid(true);
+      renderTrend();
+      updateKpis();
     }, speed);
   }
   function jumpChange(dir) {
@@ -371,9 +366,9 @@
       occupancy = data;
       if (follow) cursor = Math.max(0, (data.buckets?.length || 1) - 1);
       cursor = Math.min(cursor, Math.max(0, (data.buckets?.length || 1) - 1));
-      renderAll();
+      renderAll(false);
     } catch (err) {
-      console.error('获取大屏时间轴失败:', err);
+      console.error('获取大屏占用变化失败:', err);
       $('wall-live').classList.add('offline');
       $('wall-live-text').textContent = '数据加载失败';
     }
@@ -390,51 +385,68 @@
         select.replaceChildren(...names.map((v) => new Option(v === 'all' ? '全部域' : v, v)));
         select.value = domain;
       }
-      matrixDirty = true;
-    } catch (err) { console.error('获取域信息失败:', err); }
+      gridKey = '';
+      renderAll(false);
+    } catch (err) { console.error('获取域与槽位信息失败:', err); }
+  }
+  async function fetchUsage(ip) {
+    if (usageCache.has(ip)) return usageCache.get(ip);
+    try {
+      const res = await fetch(`/api/devices/${encodeURIComponent(ip)}/usage?limit=60`, { cache: 'no-store' });
+      const data = res.ok ? await res.json() : { usage: [] };
+      usageCache.set(ip, data.usage || []);
+      return usageCache.get(ip);
+    } catch (_) {
+      usageCache.set(ip, []);
+      return [];
+    }
   }
   function showAuth() {
     stopPlay();
     clearInterval(refreshTimer);
     $('auth-wall').hidden = false;
   }
-  function hitTest(event) {
-    const rect = canvas.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
-    if (y < HEADER_H) return null;
-    const row = hitRows.find((r) => y >= r.y && y < r.y + r.h);
-    const col = Math.floor((x - LABEL_W) / Math.max(cellWidth, 0.001));
-    return { row, col: x >= LABEL_W && col >= 0 && col < (occupancy?.labels?.length || 0) ? col : -1, x, y };
-  }
-  function showTooltip(event, hit) {
+
+  function showTooltip(event, entry) {
     const tip = $('wall-tooltip');
-    if (!hit?.row) { tip.hidden = true; return; }
-    const h = hit.row;
-    let html = '';
-    if (h.type === 'group') {
-      html = `<h4>${esc(h.name)}</h4><div class="row"><span>IP 总数</span><b>${h.count}</b></div><div class="row"><span>有波动</span><b>${h.volatile}</b></div>`;
-    } else if (h.type === 'stable') {
-      html = `<h4>稳定 IP · ${esc(h.name)}</h4><div class="row"><span>稳定在线</span><b>${h.on}</b></div><div class="row"><span>稳定离线</span><b>${h.off}</b></div><div class="row"><span>无数据</span><b>${h.none}</b></div><div class="row"><span>操作</span><b>点击${h.expanded ? '收起' : '展开'}明细</b></div>`;
-    } else {
-      const row = h.row;
-      const v = row.cells?.[hit.col] ?? 0;
-      const state = v === 1 ? '<span style="color:var(--green)">在线</span>' : v === 2 ? '<span style="color:var(--red)">离线</span>' : '未采集';
-      html = `<h4 class="mono">${esc(row.ip)}</h4>` +
-        (row.hostname ? `<div class="row"><span>主机名</span><b>${esc(row.hostname)}</b></div>` : '') +
-        (row.mac ? `<div class="row"><span>MAC</span><b class="mono">${esc(row.mac)}</b></div>` : '') +
-        `<div class="row"><span>时间</span><b>${esc(fmtFull(occupancy.buckets?.[hit.col]))}</b></div>` +
-        `<div class="row"><span>状态</span><b>${state}</b></div>` +
-        `<div class="row"><span>波动次数</span><b>${h.stat.changes}</b></div>` +
-        `<div class="row"><span>在线率</span><b>${occupancyRate(row).toFixed(1)}%</b></div>` +
-        (hit.col >= 0 ? `<div class="row"><span>本桶上/下线</span><b>${num(occupancy.bucket_up?.[hit.col])} / ${num(occupancy.bucket_down?.[hit.col])}</b></div>` : '');
-    }
+    const row = rowMap.get(entry.ip);
+    const cells = row?.cells || [];
+    const v = cells[cursor] ?? 0;
+    const state = v === 1 ? '<span style="color:var(--green)">在线</span>'
+      : v === 2 ? '<span style="color:var(--red)">离线</span>' : '未发现';
+    const idx = lastChangeIndex(cells, cursor);
+    const changeAt = idx >= 0 ? fmtFull(occupancy?.buckets?.[idx]) : '所选区间内无变化';
+    let html = `<h4 class="mono">${esc(entry.ip)} <span style="color:var(--muted);font-size:11px">${esc(entry.domain)}</span></h4>` +
+      `<div class="row"><span>当前时间片状态</span><b>${state}（${esc(fmtFull(occupancy?.buckets?.[cursor]))}）</b></div>` +
+      `<div class="row"><span>最近变动时间</span><b>${esc(changeAt)}</b></div>` +
+      `<div class="row"><span>区间波动次数 / 在线率</span><b>${countChanges(cells)} 次 / ${occupancyRate(row).toFixed(1)}%</b></div>` +
+      (entry.slot.mac ? `<div class="row"><span>MAC</span><b class="mono">${esc(entry.slot.mac)}</b></div>` : '') +
+      (entry.slot.hostname ? `<div class="row"><span>主机名</span><b>${esc(entry.slot.hostname)}</b></div>` : '') +
+      (entry.slot.recent_mac_change ? '<div class="row"><span>48h MAC/设备变化</span><b style="color:var(--violet)">是</b></div>' : '') +
+      (entry.slot.recent_offline ? '<div class="row"><span>刚离线标记</span><b style="color:var(--amber)">30 分钟内</b></div>' : '');
     tip.innerHTML = html;
     tip.hidden = false;
     const left = Math.min(event.clientX + 14, window.innerWidth - tip.offsetWidth - 12);
     const top = Math.min(event.clientY + 14, window.innerHeight - tip.offsetHeight - 12);
     tip.style.left = `${Math.max(8, left)}px`;
     tip.style.top = `${Math.max(8, top)}px`;
+    // 懒加载 MAC 变化明细，追加到悬浮卡片
+    fetchUsage(entry.ip).then((usage) => {
+      if (tip.hidden || tip.dataset.ip !== entry.ip) return;
+      const changes = [];
+      for (let i = 1; i < usage.length; i++) {
+        if (usage[i].mac && usage[i - 1].mac && usage[i].mac !== usage[i - 1].mac) {
+          changes.push(`${fmtFull(usage[i].start_ts)} ${usage[i - 1].mac}→${usage[i].mac}`);
+        }
+      }
+      if (changes.length) {
+        const div = document.createElement('div');
+        div.className = 'row';
+        div.style.marginTop = '4px';
+        div.innerHTML = `<span>MAC 变更明细</span><b style="color:var(--violet);max-width:220px;text-align:right">${esc(changes.slice(-3).join('；'))}</b>`;
+        tip.appendChild(div);
+      }
+    });
   }
 
   function bindEvents() {
@@ -456,14 +468,15 @@
     });
     $('wall-domain').addEventListener('change', (e) => {
       domain = e.target.value;
-      collapsedGroups.clear();
-      expandedStable.clear();
+      gridKey = '';
       fetchData();
+      fetchSnapshot();
     });
-    $('wall-sort').addEventListener('change', (e) => { sortMode = e.target.value; matrixDirty = true; renderAll(); });
-    $('fold-stable').addEventListener('change', (e) => { foldStable = e.target.checked; matrixDirty = true; renderAll(); });
-    $('fold-domain').addEventListener('change', (e) => { foldDomain = e.target.checked; matrixDirty = true; renderAll(); });
-    $('wall-refresh').addEventListener('click', fetchData);
+    $('compare-mode').addEventListener('change', (e) => { compareMode = e.target.value; renderAll(false); });
+    $('cell-size').addEventListener('change', (e) => { cellSize = Number(e.target.value); gridKey = ''; renderAll(false); });
+    $('show-change').addEventListener('change', (e) => { showChange = e.target.checked; renderAll(false); });
+    $('only-change').addEventListener('change', (e) => { onlyChange = e.target.checked; renderAll(false); });
+    $('wall-refresh').addEventListener('click', () => { fetchData(); fetchSnapshot(); });
     $('wall-follow').addEventListener('click', () => { setFollow(true); stopPlay(); fetchData(); });
     $('btn-play').addEventListener('click', () => playing ? stopPlay() : startPlay());
     $('btn-next-change').addEventListener('click', () => jumpChange(1));
@@ -483,49 +496,31 @@
       if (e.key === 'ArrowLeft') setCursor(cursor - 1);
       if (e.key === ' ') { e.preventDefault(); playing ? stopPlay() : startPlay(); }
     });
-    canvas.addEventListener('mousemove', (e) => {
-      lastHover = hitTest(e);
-      showTooltip(e, lastHover);
+    $('wall-groups').addEventListener('mouseover', (e) => {
+      const cell = e.target.closest('.wall-slot');
+      if (!cell) return;
+      const entry = slotEls.get(`${cell.dataset.domain || entryDomain(cell)}\0${cell.dataset.ip}`)
+        || [...slotEls.values()].find((s) => s.ip === cell.dataset.ip);
+      if (!entry) return;
+      $('wall-tooltip').dataset.ip = entry.ip;
+      showTooltip(e, entry);
     });
-    canvas.addEventListener('mouseleave', () => { $('wall-tooltip').hidden = true; lastHover = null; });
-    canvas.addEventListener('click', (e) => {
-      const hit = hitTest(e);
-      if (!hit?.row) return;
-      if (hit.row.type === 'group') {
-        const name = hit.row.name;
-        collapsedGroups.has(name) ? collapsedGroups.delete(name) : collapsedGroups.add(name);
-      } else if (hit.row.type === 'stable') {
-        const key = hit.row.key;
-        expandedStable.has(key) ? expandedStable.delete(key) : expandedStable.add(key);
-      } else if (hit.col >= 0) {
-        setCursor(hit.col);
+    $('wall-groups').addEventListener('mousemove', (e) => {
+      if (!$('wall-tooltip').hidden) {
+        const tip = $('wall-tooltip');
+        const left = Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 12);
+        const top = Math.min(e.clientY + 14, window.innerHeight - tip.offsetHeight - 12);
+        tip.style.left = `${Math.max(8, left)}px`;
+        tip.style.top = `${Math.max(8, top)}px`;
       }
-      renderAll();
-      if (lastHover) showTooltip(e, hitTest(e));
     });
-    $('matrix-wrap').addEventListener('wheel', (e) => {
-      e.preventDefault();
-      scrollRow = Math.max(0, scrollRow + Math.sign(e.deltaY) * 3);
-      matrixDirty = true;
-      drawMatrix();
-    }, { passive: false });
-    $('matrix-thumb').addEventListener('pointerdown', (e) => {
-      const thumb = e.target;
-      const startY = e.clientY;
-      const startTop = thumb.offsetTop;
-      const move = (ev) => {
-        const maxTop = Math.max(0, badgeWidth - thumb.offsetHeight);
-        const ratio = maxTop > 0 ? (startTop + ev.clientY - startY) / maxTop : 0;
-        const maxScroll = Math.max(1, viewRows.length - Math.floor((canvas.getBoundingClientRect().height - HEADER_H) / rowH));
-        scrollRow = Math.round(Math.max(0, Math.min(1, ratio)) * maxScroll);
-        matrixDirty = true;
-        drawMatrix();
-      };
-      const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
-      window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', up);
-    });
-    window.addEventListener('resize', () => { syncMatrixSize(); drawTrend(); });
+    $('wall-groups').addEventListener('mouseleave', () => { $('wall-tooltip').hidden = true; });
+    window.addEventListener('scroll', () => { $('wall-tooltip').hidden = true; }, true);
+    window.addEventListener('resize', renderTrend);
+  }
+  function entryDomain(cell) {
+    const section = cell.closest('.wall-group');
+    return section?.querySelector('.wall-group-head span')?.textContent || '';
   }
 
   async function init() {
@@ -534,14 +529,13 @@
       const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
       const status = await res.json();
       if (status.needs_setup || !status.authenticated) { showAuth(); return; }
-    } catch (err) {
+    } catch (_) {
       showAuth();
       return;
     }
-    await fetchSnapshot();
     setFollow(true);
-    await fetchData();
-    syncMatrixSize();
+    await Promise.all([fetchSnapshot(), fetchData()]);
+    renderAll(false);
   }
   init();
 })();
