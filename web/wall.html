@@ -25,16 +25,19 @@
         <button class="btn" id="btn-labels" title="配置 IP / MAC / 备注（名字）">IP 备注</button>
         <button class="btn" id="wall-follow" title="游标锁定最新时间片并每 30 秒自动刷新">跟随当前</button>
         <button class="btn" id="wall-fullscreen" title="浏览器全屏（F）">全屏</button>
-        <a class="btn" href="/">← 返回看板</a>
+        <a class="btn" href="/">← 返回主页</a>
       </div>
     </header>
 
-    <section class="kpis" id="wall-kpis">
-      <div class="kpi"><span>正在查看时间片</span><b id="k-cursor">--:--</b><small id="k-context"></small></div>
-      <div class="kpi"><span>在线 / 离线</span><b><span class="green" id="k-online">--</span><span class="sep">/</span><span class="red" id="k-offline">--</span></b><small id="k-total">共 -- 个 IP</small></div>
-      <div class="kpi"><span>本片新增 / 掉线</span><b><span class="green" id="k-up">--</span><span class="sep">/</span><span class="red" id="k-down">--</span></b><small id="k-cum">区间累计 ↑-- ↓--</small></div>
-      <div class="kpi"><span>相对对比基准</span><b id="k-diff">--</b><small id="k-diff-label">与上一时间片相比</small></div>
-      <div class="kpi"><span>区间有波动 / MAC 变化</span><b><span class="amber" id="k-volatile">--</span><span class="sep">/</span><span class="violet" id="k-mac">--</span></b><small id="k-span">-- 个时间片</small></div>
+    <section class="kpis" id="wall-kpis" aria-label="核心状态指标">
+      <div class="kpi kpi-primary"><span>在线设备</span><b class="green" id="w-online">--</b><small id="w-online-sub">实时探测</small></div>
+      <div class="kpi kpi-primary"><span>已发现设备</span><b id="w-total">--</b><small id="w-total-sub">扫描目标 -- 个 IP</small></div>
+      <div class="kpi kpi-primary"><span>当前在线率</span><b class="cyan" id="w-rate">--</b><small>基于本轮探测结果</small></div>
+      <div class="kpi kpi-secondary"><span>正在查看时间片</span><b id="k-cursor">--:--</b><small id="k-context"></small></div>
+      <div class="kpi kpi-secondary"><span>在线 / 离线</span><b><span class="green" id="k-online">--</span><span class="sep">/</span><span class="red" id="k-offline">--</span></b><small id="k-total">共 -- 个 IP</small></div>
+      <div class="kpi kpi-secondary"><span>本片新增 / 掉线</span><b><span class="green" id="k-up">--</span><span class="sep">/</span><span class="red" id="k-down">--</span></b><small id="k-cum">区间累计 ↑-- ↓--</small></div>
+      <div class="kpi kpi-secondary"><span>相对对比基准</span><b id="k-diff">--</b><small id="k-diff-label">与上一时间片相比</small></div>
+      <div class="kpi kpi-secondary"><span>区间有波动 / MAC 变化</span><b><span class="amber" id="k-volatile">--</span><span class="sep">/</span><span class="violet" id="k-mac">--</span></b><small id="k-span">-- 个时间片</small></div>
     </section>
 
     <section class="toolbar">

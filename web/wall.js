@@ -111,29 +111,35 @@
     return row?.known_buckets ? (row.online_buckets / row.known_buckets) * 100 : 0;
   }
 
-  // 自适应尺寸：依据可用宽度、高度与最大域槽位数估算最合适的格子边长，
-  // 使常见 254 / 4096 槽位在单屏内尽量铺满而不过大，窗口缩放时自动重算。
-  function effectiveCellSize(domains) {
-    if (cellSize > 0) return cellSize;
+  // 自适应铺满：依据网格容器可用宽高、槽位数与横竖屏计算列数及格子宽高；
+  // 固定尺寸模式下按指定边长计算列数并居中，窗口缩放 / 独立全屏时自动重算。
+  function wallGridLayout(domains) {
     const scroll = $('grid-scroll');
-    const availW = Math.max(280, (scroll?.clientWidth || window.innerWidth - 48) - 24);
-    const availH = Math.max(
-      180,
-      Math.floor(window.innerHeight * (isGridFullscreen() ? 0.72 : 0.42))
-    );
+    const availW = Math.max(280, (scroll?.clientWidth || window.innerWidth - 48) - 8);
+    // 取滚动可视区高度而非 wall-groups 内容高度，避免内容高度反馈导致格子越算越小。
+    const availH = Math.max(180, (scroll?.clientHeight || Math.floor(window.innerHeight * 0.55)) - 36);
+    const gap = availW < 600 ? 3 : 5;
+    const maxCell = window.innerWidth < 600 ? 44 : 60;
+    if (cellSize > 0) {
+      const size = cellSize;
+      const cols = Math.max(1, Math.floor((availW + gap) / (size + gap)));
+      return { cols, gap, slotW: size, slotH: size, cell: size };
+    }
     const maxSlots = Math.max(1, ...domains.map((d) => (d.slots || []).length));
-    const cols = Math.max(6, Math.min(64, Math.round(Math.sqrt(maxSlots * availW / availH))));
+    const cols = Math.max(6, Math.min(96, Math.round(Math.sqrt(maxSlots * availW / availH))));
     const rows = Math.ceil(maxSlots / cols);
-    const fit = Math.floor(Math.min(availW / cols, availH / Math.max(1, rows)));
-    return Math.max(24, Math.min(60, fit));
+    const slotW = Math.max(20, Math.min(maxCell, Math.floor((availW - (cols - 1) * gap) / cols)));
+    const slotH = Math.max(20, Math.min(maxCell, Math.floor((availH - (rows - 1) * gap) / Math.max(1, rows))));
+    return { cols, gap, slotW, slotH, cell: Math.min(slotW, slotH) };
   }
 
   function buildGrid() {
     const groupsEl = $('wall-groups');
     const domains = (snapshot?.domains || []).filter((d) => domain === 'all' || d.name === domain);
-    const size = effectiveCellSize(domains);
+    const layout = wallGridLayout(domains);
+    const size = layout.cell;
     // 键包含每个域的槽位 IP 列表与实际格子尺寸：设备或视口变化时重建 DOM，内容变化时只更新文本与状态。
-    const key = `${domains.map((d) => `${d.name}:${(d.slots || []).map((s) => s.ip).join(',')}`).join('|')}|${size}`;
+    const key = `${domains.map((d) => `${d.name}:${(d.slots || []).map((s) => s.ip).join(',')}`).join('|')}|${layout.cols}|${layout.slotW}|${layout.slotH}|${layout.gap}`;
     if (key === gridKey) return;
     gridKey = key;
     slotEls.clear();
@@ -155,7 +161,11 @@
       head.append(name, sub);
       const cells = document.createElement('div');
       cells.className = `wall-cells${size < 38 ? ' dense' : size < 54 ? ' compact' : ''}`;
+      cells.style.setProperty('--cols', layout.cols);
+      cells.style.setProperty('--slot-w', `${layout.slotW}px`);
+      cells.style.setProperty('--slot-h', `${layout.slotH}px`);
       cells.style.setProperty('--cell', `${size}px`);
+      cells.style.setProperty('--gap', `${layout.gap}px`);
       for (const slot of d.slots || []) {
         const el = document.createElement('div');
         el.className = 'wall-slot unknown';
@@ -312,6 +322,14 @@
   }
 
   function updateKpis() {
+    const stats = snapshot?.stats;
+    if (stats) {
+      $('w-online').textContent = num(stats.online);
+      $('w-total').textContent = num(stats.total);
+      $('w-rate').textContent = `${(num(stats.online_rate) * 100).toFixed(1)}%`;
+      $('w-online-sub').textContent = `离线 ${num(stats.offline)} 台`;
+      $('w-total-sub').textContent = `扫描目标 ${num(snapshot?.scan?.targets)} 个 IP`;
+    }
     const o = occupancy;
     if (!o) return;
     // KPI 与可见格子严格一致：0=未采集始终显示灰，已发现离线显示红。
