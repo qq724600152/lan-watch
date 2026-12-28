@@ -12,7 +12,7 @@
   let rangeMinutes = 1440;
   let bucketSecs = 1800;
   let compareMode = 'prev';
-  let cellSize = 86;
+  let cellSize = 0; // 0 = 自适应：按视口与槽位数动态计算格子尺寸
   let showChange = true;
   let onlyChange = false;
   let cursor = 0;
@@ -106,11 +106,26 @@
     return row?.known_buckets ? (row.online_buckets / row.known_buckets) * 100 : 0;
   }
 
+  // 自适应尺寸：依据可用宽度、高度与最大域槽位数估算最合适的格子边长，
+  // 使常见 254 / 4096 槽位在单屏内尽量铺满而不过大，窗口缩放时自动重算。
+  function effectiveCellSize(domains) {
+    if (cellSize > 0) return cellSize;
+    const scroll = $('grid-scroll');
+    const availW = Math.max(280, (scroll?.clientWidth || window.innerWidth - 48) - 24);
+    const availH = Math.max(180, Math.floor(window.innerHeight * 0.42));
+    const maxSlots = Math.max(1, ...domains.map((d) => (d.slots || []).length));
+    const cols = Math.max(6, Math.min(64, Math.round(Math.sqrt(maxSlots * availW / availH))));
+    const rows = Math.ceil(maxSlots / cols);
+    const fit = Math.floor(Math.min(availW / cols, availH / Math.max(1, rows)));
+    return Math.max(24, Math.min(60, fit));
+  }
+
   function buildGrid() {
     const groupsEl = $('wall-groups');
     const domains = (snapshot?.domains || []).filter((d) => domain === 'all' || d.name === domain);
-    // 键包含每个域的槽位 IP 列表：设备增减时才重建 DOM，内容变化时只更新文本与状态。
-    const key = `${domains.map((d) => `${d.name}:${(d.slots || []).map((s) => s.ip).join(',')}`).join('|')}|${cellSize}`;
+    const size = effectiveCellSize(domains);
+    // 键包含每个域的槽位 IP 列表与实际格子尺寸：设备或视口变化时重建 DOM，内容变化时只更新文本与状态。
+    const key = `${domains.map((d) => `${d.name}:${(d.slots || []).map((s) => s.ip).join(',')}`).join('|')}|${size}`;
     if (key === gridKey) return;
     gridKey = key;
     slotEls.clear();
@@ -131,8 +146,8 @@
       sub.textContent = `${(d.slots || []).length} 个 IP · 在线 ${d.stats?.online ?? 0} / 离线 ${d.stats?.offline ?? 0}`;
       head.append(name, sub);
       const cells = document.createElement('div');
-      cells.className = 'wall-cells';
-      cells.style.setProperty('--cell', `${cellSize}px`);
+      cells.className = `wall-cells${size < 38 ? ' dense' : size < 54 ? ' compact' : ''}`;
+      cells.style.setProperty('--cell', `${size}px`);
       for (const slot of d.slots || []) {
         const el = document.createElement('div');
         el.className = 'wall-slot unknown';
@@ -592,7 +607,13 @@
     });
     $('wall-groups').addEventListener('mouseleave', () => { $('wall-tooltip').hidden = true; });
     window.addEventListener('scroll', () => { $('wall-tooltip').hidden = true; }, true);
-    window.addEventListener('resize', renderTrend);
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      renderTrend();
+      if (cellSize !== 0) return;
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => { gridKey = ''; renderAll(false); }, 150);
+    });
   }
   function entryDomain(cell) {
     const section = cell.closest('.wall-group');

@@ -122,7 +122,9 @@ code { background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 4px; 
 .overlay[hidden] { display: none; }
 .drawer { margin-left: auto; height: 100%; width: min(430px, 100%); background: var(--panel); border-left: 1px solid var(--line); padding: 24px; overflow-y: auto; }
 .drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
-.drawer-head h2 { margin: 0; font-size: 17px; }
+.drawer-head h2 { margin: 0; font-size: 17px; display: flex; align-items: center; gap: 8px; }
+.dirty-badge { font-size: 11px; font-weight: 600; color: var(--amber); border: 1px solid rgba(255,159,67,.5); background: rgba(255,159,67,.12); border-radius: 999px; padding: 2px 8px; }
+.dirty-badge[hidden] { display: none; }
 .drawer-desc { color: var(--muted); font-size: 12px; margin: 0 0 18px; }
 .drawer form { display: flex; flex-direction: column; gap: 13px; }
 .drawer label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #c3cee0; }

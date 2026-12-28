@@ -39,6 +39,13 @@
   let lastAccessSignature = '';
   const fetchErrors = new Map();
   let lastFocused = null;
+  let configDirty = false;
+
+  function setConfigDirty(flag) {
+    configDirty = flag;
+    const badge = $('config-dirty');
+    if (badge) badge.hidden = !flag;
+  }
 
   function syncOverlayState() {
     const any = [...document.querySelectorAll('.overlay')].some((o) => !o.hidden);
@@ -652,7 +659,9 @@
           cells.dataset.cols = String(cols);
           cells.style.setProperty('--cols', cols);
         }
-        if (group.previousElementSibling !== prev) {
+        // 新创建的 group 尚未挂载时必须插入容器：此时 previousElementSibling 为 null，
+        // 若只比较兄弟节点会与 prev=null 相等而漏插，导致整个网格为空。
+        if (group.parentElement !== container || group.previousElementSibling !== prev) {
           container.insertBefore(group, prev ? prev.nextSibling : container.firstChild);
         }
         prev = group;
@@ -874,6 +883,7 @@
     form.elements.wifi_min_short_sessions.value = config.wifi_min_short_sessions ?? 3;
     form.elements.trend_hours.value = config.trend_hours;
     form.elements.history_retention_days.value = config.history_retention_days;
+    setConfigDirty(false);
   }
 
   async function openConfig() {
@@ -938,6 +948,7 @@
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || '保存失败');
+      setConfigDirty(false);
       $('config-msg').style.color = 'var(--green)';
       $('config-msg').textContent = result.message;
       await fetchSnapshot();
@@ -1418,6 +1429,16 @@
       const device = snapshot?.devices.find((d) => d.ip === row.dataset.ip);
       if (device) openDetail(device);
     });
+    // 参数表单任意修改即标记未保存，关闭抽屉（✕ / 取消 / 遮罩 / Esc）时须二次确认，
+    // 避免误点或误按 Esc 丢失编辑内容。
+    const markDirty = () => {
+      if (configDirty) return;
+      setConfigDirty(true);
+      $('config-msg').style.color = 'var(--amber)';
+      $('config-msg').textContent = '有未保存的修改，关闭前将提示确认；请点击「保存并生效」生效。';
+    };
+    $('config-form').addEventListener('input', markDirty);
+    $('config-form').addEventListener('change', markDirty);
     document.querySelectorAll('[data-close]').forEach((button) => {
       button.addEventListener('click', () => closeOverlay(button.dataset.close));
     });
@@ -1463,6 +1484,10 @@
   function closeOverlay(id) {
     const overlay = $(id);
     if (!overlay || overlay.hidden) return;
+    if (id === 'config-overlay' && configDirty) {
+      if (!window.confirm('参数设置存在未保存的修改，确定放弃修改并关闭吗？')) return;
+      setConfigDirty(false);
+    }
     overlay.hidden = true;
     $('grid-tooltip').hidden = true;
     if (id === 'detail-overlay') {

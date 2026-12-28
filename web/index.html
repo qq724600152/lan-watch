@@ -178,7 +178,7 @@
 
   <div class="overlay" id="config-overlay" role="dialog" aria-modal="true" aria-labelledby="config-title" hidden>
     <div class="drawer">
-      <div class="drawer-head"><h2 id="config-title">监控参数</h2><button class="icon-btn" data-close="config-overlay">✕</button></div>
+      <div class="drawer-head"><h2 id="config-title">监控参数 <span class="dirty-badge" id="config-dirty" hidden>未保存修改</span></h2><button class="icon-btn" data-close="config-overlay">✕</button></div>
       <p class="drawer-desc">修改后点击保存，新参数在下一轮扫描立即生效并写入 <code>config.toml</code>；修改「历史保留天数」会立即执行一次数据清理。首次使用请手动填写扫描网段。</p>
       <p class="drawer-desc" id="detected-subnets"></p>
       <form id="config-form">

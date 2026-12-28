@@ -132,7 +132,7 @@ impl Default for Config {
             offline_threshold: 2,
             history_retention_days: 90,
             arp_refresh_every: 3,
-            trend_hours: 24,
+            trend_hours: 72,
             log_level: "info".into(),
         }
     }
