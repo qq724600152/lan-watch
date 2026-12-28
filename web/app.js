@@ -47,6 +47,16 @@
     if (badge) badge.hidden = !flag;
   }
 
+  let toastTimer = null;
+  function showToast(message) {
+    const el = $('app-toast');
+    if (!el) return;
+    el.textContent = message;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 3500);
+  }
+
   function syncOverlayState() {
     const any = [...document.querySelectorAll('.overlay')].some((o) => !o.hidden);
     document.body.style.overflow = any ? 'hidden' : '';
@@ -572,11 +582,13 @@
       <div class="row"><span>所属域</span><b>${esc(domain.name)}</b></div>
       <div class="row"><span>近期标记</span><b>${activity}</b></div>
       <div class="row"><span>主机名</span><b>${esc(slot.hostname || '--')}</b></div>
-      <div class="row"><span>MAC</span><b>${esc(slot.mac || '--')} ${accessBadgeHtml(slot.mac)}</b></div>
-      ${(() => {
-        const info = accessInfoForMac(slot.mac);
-        return info ? `<div class="row"><span>接入判定</span><b>${esc(info.reason)}</b></div>` : '';
-      })()}
+      ${slot.note
+        ? `<div class="row"><span>备注</span><b style="color:var(--cyan)">${esc(slot.note)}</b></div>`
+        : `<div class="row"><span>MAC</span><b>${esc(slot.mac || '--')} ${accessBadgeHtml(slot.mac)}</b></div>
+           ${(() => {
+             const info = accessInfoForMac(slot.mac);
+             return info ? `<div class="row"><span>接入判定</span><b>${esc(info.reason)}</b></div>` : '';
+           })()}`}
       <div class="row"><span>延迟 / 方式</span><b>${esc(fmtLatency(slot.latency_ms))} / ${method}</b></div>
       <div class="row"><span>累计在线</span><b>${esc(fmtDuration(slot.total_online_ms))}</b></div>
       <div class="row"><span>可用率 / 上线</span><b>${esc(pct(slot.availability))} / ${esc(num(slot.sessions))}</b></div>
@@ -904,6 +916,7 @@
       : '未检测到本机网卡网段，请手动填写 CIDR。';
     $('config-msg').textContent = '';
     $('grid-tooltip').hidden = true;
+    loadLabels();
     if (!syncOverlayState()) lastFocused = document.activeElement;
     $('config-overlay').hidden = false;
     syncOverlayState();
@@ -951,6 +964,9 @@
       setConfigDirty(false);
       $('config-msg').style.color = 'var(--green)';
       $('config-msg').textContent = result.message;
+      // 保存成功后直接关闭参数抽屉，无需二次点击；结果通过短暂提示展示。
+      closeOverlay('config-overlay');
+      showToast(result.message);
       await fetchSnapshot();
       // 后端已立即触发扫描；短时间内补拉几次，确保 WebSocket 断开时 UI 也能及时刷新。
       for (const delay of [600, 1600, 3200]) {
@@ -965,6 +981,63 @@
       $('config-msg').style.color = 'var(--red)';
       $('config-msg').textContent = err.message;
     }
+  }
+
+  let ipLabels = [];
+  function renderLabelList() {
+    const box = $('label-list');
+    if (!box) return;
+    if (!ipLabels.length) {
+      box.innerHTML = '<div class="label-empty">尚未配置 IP 备注，可在上方添加。</div>';
+      return;
+    }
+    box.innerHTML = ipLabels.map((item) => `
+      <div class="label-item">
+        <span><b class="mono">${esc(item.ip)}</b>
+          ${item.note ? `<b class="label-name">${esc(item.note)}</b>` : ''}
+          ${item.mac ? `<span class="label-mac">${esc(item.mac)}</span>` : ''}
+        </span>
+        <button type="button" class="btn" data-del-ip="${esc(item.ip)}">删除</button>
+      </div>`).join('');
+  }
+  async function loadLabels() {
+    try {
+      const res = await fetch('/api/labels', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      ipLabels = data.items || [];
+      renderLabelList();
+    } catch (err) { console.error('读取 IP 备注失败:', err); }
+  }
+  async function saveLabel(event) {
+    event.preventDefault();
+    const ip = $('label-ip').value.trim();
+    const mac = $('label-mac').value.trim();
+    const note = $('label-note').value.trim();
+    try {
+      const res = await fetch('/api/labels', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip, mac, note }),
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || '保存失败');
+      $('label-ip').value = '';
+      $('label-mac').value = '';
+      $('label-note').value = '';
+      await loadLabels();
+      showToast(result.message);
+      await fetchSnapshot();
+    } catch (err) { showToast(err.message); }
+  }
+  async function deleteLabel(ip) {
+    try {
+      const res = await fetch(`/api/labels/${encodeURIComponent(ip)}`, { method: 'DELETE' });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || '删除失败');
+      await loadLabels();
+      showToast(result.message);
+      await fetchSnapshot();
+    } catch (err) { showToast(err.message); }
   }
 
   async function triggerScan() {
@@ -1431,14 +1504,20 @@
     });
     // 参数表单任意修改即标记未保存，关闭抽屉（✕ / 取消 / 遮罩 / Esc）时须二次确认，
     // 避免误点或误按 Esc 丢失编辑内容。
-    const markDirty = () => {
-      if (configDirty) return;
+    const markDirty = (event) => {
+      // IP 备注编辑独立保存，不属于监控参数变更，不触发未保存确认。
+      if (configDirty || event.target.closest('#label-editor')) return;
       setConfigDirty(true);
       $('config-msg').style.color = 'var(--amber)';
-      $('config-msg').textContent = '有未保存的修改，关闭前将提示确认；请点击「保存并生效」生效。';
+      $('config-msg').textContent = '有未保存的修改，关闭前将提示确认；请点击「保存并关闭」生效。';
     };
     $('config-form').addEventListener('input', markDirty);
     $('config-form').addEventListener('change', markDirty);
+    $('btn-label-save').addEventListener('click', saveLabel);
+    $('label-list').addEventListener('click', (event) => {
+      const btn = event.target.closest('button[data-del-ip]');
+      if (btn) deleteLabel(btn.dataset.delIp);
+    });
     document.querySelectorAll('[data-close]').forEach((button) => {
       button.addEventListener('click', () => closeOverlay(button.dataset.close));
     });

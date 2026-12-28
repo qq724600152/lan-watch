@@ -165,9 +165,11 @@ impl Auth {
             .hash_password(b"dummy-password-for-timing-equalization", &salt)
             .map_err(|err| anyhow::anyhow!("初始化口令校验器失败: {err}"))?
             .to_string();
+        // 只用已发生的 last_seen_at 初始化单调时钟；若用 expires_at（未来时刻），
+        // 重启后 now_monotonic() 会跳到过期时间并把全部有效会话清理掉。
         let max_session_ts: i64 = conn
             .query_row(
-                "SELECT COALESCE(MAX(expires_at), 0) FROM sessions",
+                "SELECT COALESCE(MAX(last_seen_at), 0) FROM sessions",
                 [],
                 |row| row.get(0),
             )
@@ -591,6 +593,24 @@ mod tests {
             auth.setup("other", "AnotherPass123!"),
             Err(AuthError::Conflict(_))
         ));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn sessions_survive_reopen() {
+        let (auth, path) = temp_auth("reopen");
+        let session = auth.setup("admin", "StrongPass123!").unwrap();
+        drop(auth);
+        let reopened = Auth::open(&path).unwrap();
+        assert!(
+            reopened
+                .status(&cookie_headers(&session.token))
+                .unwrap()
+                .authenticated,
+            "重启后有效会话不得被启动清理误删"
+        );
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }

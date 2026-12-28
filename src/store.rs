@@ -55,6 +55,17 @@ pub struct DeviceDto {
     pub probes: u32,
     pub hits: u32,
     pub availability: f64,
+    /// 用户为 IP 配置的备注（名字）；有备注时前端优先展示备注而非 MAC。
+    pub note: String,
+}
+
+/// 用户为网段内 IP 配置的静态 MAC 与备注（名字）。
+#[derive(Debug, Clone, Serialize)]
+pub struct IpLabelDto {
+    pub ip: String,
+    pub mac: Option<String>,
+    pub note: String,
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -334,6 +345,13 @@ impl Store {
             CREATE INDEX IF NOT EXISTS idx_usage_start ON ip_usage(start_ts);
             CREATE INDEX IF NOT EXISTS idx_usage_open ON ip_usage(end_ts, last_seen);
             CREATE INDEX IF NOT EXISTS idx_usage_end ON ip_usage(end_ts);
+
+            CREATE TABLE IF NOT EXISTS ip_labels (
+                ip TEXT PRIMARY KEY,
+                mac TEXT,
+                note TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
         let has_method = {
@@ -846,10 +864,73 @@ impl Store {
                 } else {
                     0.0
                 },
+                note: String::new(),
+            })
+        })?;
+        let mut devices = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        drop(conn);
+        // 叠加用户配置的静态 MAC 与备注；不写回 devices 表，避免影响真实 MAC 变化检测。
+        let labels = self.label_map()?;
+        for device in &mut devices {
+            if let Some(label) = labels.get(&device.ip) {
+                device.note = label.note.clone();
+                if let Some(mac) = &label.mac {
+                    device.mac = Some(mac.clone());
+                }
+            }
+        }
+        Ok(devices)
+    }
+
+    pub fn list_labels(&self) -> anyhow::Result<Vec<IpLabelDto>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt =
+            conn.prepare("SELECT ip, mac, note, updated_at FROM ip_labels ORDER BY ip")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(IpLabelDto {
+                ip: row.get(0)?,
+                mac: row.get(1)?,
+                note: row.get(2)?,
+                updated_at: row.get(3)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)
+    }
+
+    pub fn label_map(&self) -> anyhow::Result<HashMap<String, IpLabelDto>> {
+        Ok(self
+            .list_labels()?
+            .into_iter()
+            .map(|label| (label.ip.clone(), label))
+            .collect())
+    }
+
+    pub fn upsert_label(&self, ip: &str, mac: Option<&str>, note: &str) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mac = mac.map(|value| value.trim().replace('-', ":").to_uppercase());
+        conn.execute(
+            "INSERT INTO ip_labels (ip, mac, note, updated_at) VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(ip) DO UPDATE SET mac = excluded.mac, note = excluded.note, updated_at = excluded.updated_at",
+            params![ip, mac, note.trim(), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_label(&self, ip: &str) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        conn.execute("DELETE FROM ip_labels WHERE ip = ?1", params![ip])?;
+        Ok(())
     }
 
     pub fn events(&self, limit: usize, since: i64) -> anyhow::Result<Vec<EventDto>> {
@@ -2374,6 +2455,44 @@ mod tests {
         assert!(!truncated);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].ip, "127.0.0.9");
+        cleanup(&path);
+    }
+
+    #[test]
+    fn ip_labels_override_mac_and_note_without_touching_devices_table() {
+        let (store, path) = temp_store("ip_labels");
+        store
+            .apply_sweep(
+                &[probe(true, 1.0)],
+                &HashMap::new(),
+                1,
+                2_000,
+                &HashSet::new(),
+            )
+            .unwrap();
+        store
+            .upsert_label("127.0.0.9", Some("aa:bb:cc:dd:ee:01"), "前台电脑")
+            .unwrap();
+        let labels = store.list_labels().unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].mac.as_deref(), Some("AA:BB:CC:DD:EE:01"));
+        assert_eq!(labels[0].note, "前台电脑");
+        let devices = store.list_devices().unwrap();
+        assert_eq!(devices[0].note, "前台电脑");
+        assert_eq!(devices[0].mac.as_deref(), Some("AA:BB:CC:DD:EE:01"));
+        // 原始 devices 表不被备注覆盖，避免影响真实 MAC 变化判定。
+        {
+            let conn = store.conn.lock().unwrap();
+            let stored_mac: Option<String> = conn
+                .query_row("SELECT mac FROM devices WHERE ip = '127.0.0.9'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert!(stored_mac.is_none());
+        }
+        store.delete_label("127.0.0.9").unwrap();
+        assert!(store.list_labels().unwrap().is_empty());
+        assert!(store.list_devices().unwrap()[0].note.is_empty());
         cleanup(&path);
     }
 

@@ -50,6 +50,8 @@ pub struct IpSlotDto {
     pub recent_offline: bool,
     /// 48 小时内该 IP 出现不同 MAC / 设备。
     pub recent_mac_change: bool,
+    /// 用户配置的备注（名字），有备注时前端优先展示备注而非 MAC。
+    pub note: String,
 }
 
 /// 按网段（域）拆分的独立视图，前端可只看某一个域而不与其他网段混在一起。
@@ -926,6 +928,7 @@ impl Monitor {
         let trend = Store::trend_counts(&trend_window, 72, None);
         let recent_events = store.events(200, generated_at - 86_400_000)?;
         let activity = store.recent_activity(generated_at)?;
+        let labels = store.label_map()?;
 
         // 每个网段（域）单独成组，避免不同网段的数据混在一起。
         let subnets = cfg.subnets.clone();
@@ -985,23 +988,28 @@ impl Monitor {
                                 online_since: device.online_since,
                                 recent_offline: recent_offline && !device.online,
                                 recent_mac_change,
+                                note: device.note.clone(),
                             },
-                            None => IpSlotDto {
-                                ip: key,
-                                discovered: false,
-                                online: false,
-                                method: None,
-                                latency_ms: None,
-                                hostname: None,
-                                mac: None,
-                                total_online_ms: 0,
-                                sessions: 0,
-                                availability: 0.0,
-                                last_seen: 0,
-                                online_since: None,
-                                recent_offline: false,
-                                recent_mac_change: false,
-                            },
+                            None => {
+                                let label = labels.get(&key);
+                                IpSlotDto {
+                                    ip: key,
+                                    discovered: false,
+                                    online: false,
+                                    method: None,
+                                    latency_ms: None,
+                                    hostname: None,
+                                    mac: label.and_then(|item| item.mac.clone()),
+                                    total_online_ms: 0,
+                                    sessions: 0,
+                                    availability: 0.0,
+                                    last_seen: 0,
+                                    online_since: None,
+                                    recent_offline: false,
+                                    recent_mac_change: false,
+                                    note: label.map(|item| item.note.clone()).unwrap_or_default(),
+                                }
+                            }
                         }
                     })
                     .collect();

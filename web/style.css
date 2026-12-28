@@ -125,6 +125,16 @@ code { background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 4px; 
 .drawer-head h2 { margin: 0; font-size: 17px; display: flex; align-items: center; gap: 8px; }
 .dirty-badge { font-size: 11px; font-weight: 600; color: var(--amber); border: 1px solid rgba(255,159,67,.5); background: rgba(255,159,67,.12); border-radius: 999px; padding: 2px 8px; }
 .dirty-badge[hidden] { display: none; }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 250; max-width: 80vw; background: #102a24; border: 1px solid rgba(47,224,166,.5); color: #dffaf0; border-radius: 10px; padding: 10px 16px; font-size: 13px; box-shadow: 0 12px 32px rgba(0,0,0,.5); }
+.toast[hidden] { display: none; }
+.label-editor { background: #0f1628; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
+.label-list { margin-top: 10px; max-height: 180px; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.label-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; padding: 6px 8px; background: #131c31; border-radius: 6px; }
+.label-item .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; color: var(--cyan); }
+.label-item .label-name { color: var(--text); font-weight: 600; }
+.label-item .label-mac { color: var(--muted); font-size: 11px; }
+.label-item button { padding: 2px 8px; font-size: 11px; }
+.label-empty { color: var(--muted); font-size: 12px; }
 .drawer-desc { color: var(--muted); font-size: 12px; margin: 0 0 18px; }
 .drawer form { display: flex; flex-direction: column; gap: 13px; }
 .drawer label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #c3cee0; }

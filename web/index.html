@@ -230,12 +230,25 @@
           <label>趋势时长（小时）<input type="number" name="trend_hours" min="1" max="720"></label>
         </div>
         <label>历史保留天数<input type="number" name="history_retention_days" min="1" max="3650"></label>
+        <h3 class="drawer-section">IP / MAC / 备注（名字）</h3>
+        <p class="drawer-desc">为网段内 IP 配置静态 MAC 与备注；有备注时主看板与大屏优先显示备注，不再显示 MAC。</p>
+        <div id="label-editor" class="label-editor">
+          <div class="form-row">
+            <label>IP<input type="text" id="label-ip" placeholder="192.168.1.10"></label>
+            <label>MAC（可选）<input type="text" id="label-mac" placeholder="AA:BB:CC:DD:EE:FF"></label>
+          </div>
+          <div class="form-row">
+            <label>备注 / 名字<input type="text" id="label-note" placeholder="前台电脑" maxlength="64"></label>
+            <button type="button" class="btn" id="btn-label-save">添加 / 更新</button>
+          </div>
+          <div id="label-list" class="label-list"></div>
+        </div>
         <div class="threshold-note">
           <b>阈值时间基准：</b>单次探测超时 / 看门狗巡检（秒、毫秒）为实时值；<code>offline_threshold</code> 与 <code>arp_refresh_every</code> 按「扫描轮次」；网格近期橙条按「刚离线 30 分钟内」、白条按「48 小时内 MAC 变化」；坐席占用图 80% 分界与趋势图按各自所选时段；LAN/WiFi 阈值按上方所选滚动窗口（默认最近 24 小时）；数据保留按天（默认 90 天）。
         </div>
         <div class="drawer-actions">
           <button type="button" class="btn" data-close="config-overlay">取消</button>
-          <button type="submit" class="btn btn-primary">保存并生效</button>
+          <button type="submit" class="btn btn-primary">保存并关闭</button>
         </div>
       </form>
       <p class="form-msg" id="config-msg"></p>
@@ -295,6 +308,7 @@
   </div>
 
   <div class="grid-tooltip" id="grid-tooltip" hidden></div>
+  <div class="toast" id="app-toast" role="status" aria-live="polite" hidden></div>
   <noscript><div class="noscript">LAN Watch 需要启用 JavaScript 才能显示实时状态与图表。</div></noscript>
 
   <script src="/app.js" defer></script>

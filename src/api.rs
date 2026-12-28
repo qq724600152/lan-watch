@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -46,6 +46,13 @@ pub struct OccupancyQuery {
     /// 优先使用：时间范围（分钟），支持 5 分钟到 7 天。
     pub minutes: Option<u32>,
     pub bucket: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LabelPayload {
+    pub ip: String,
+    pub mac: Option<String>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,7 +110,9 @@ pub fn router(state: AppState) -> Router {
         .route("/config", put(update_config))
         .route("/scan", get(trigger_scan))
         .route("/occupancy", get(occupancy))
-        .route("/access", get(access_classification));
+        .route("/access", get(access_classification))
+        .route("/labels", get(list_labels).put(upsert_label))
+        .route("/labels/{ip}", delete(delete_label));
 
     let guarded = Router::new()
         .nest("/api", public_api.merge(api))
@@ -539,6 +548,70 @@ async fn access_classification(
     .await
     .map_err(|err| anyhow::anyhow!("接入分类查询任务失败: {err}"))??;
     Ok(Json(data))
+}
+
+fn normalize_mac(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let text = raw.unwrap_or("").trim().replace('-', ":");
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() != 6
+        || !parts
+            .iter()
+            .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(bad_request("MAC 格式应为 AA:BB:CC:DD:EE:FF"));
+    }
+    Ok(Some(text.to_uppercase()))
+}
+
+async fn list_labels(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let store = state.monitor.store.clone();
+    let items = tokio::task::spawn_blocking(move || store.list_labels())
+        .await
+        .map_err(|err| anyhow::anyhow!("读取 IP 备注任务失败: {err}"))??;
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn upsert_label(
+    State(state): State<AppState>,
+    Json(payload): Json<LabelPayload>,
+) -> ApiResult<Json<Value>> {
+    let ip = payload.ip.trim();
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return Err(bad_request(format!("非法 IP 地址: {ip}")));
+    }
+    let mac = normalize_mac(payload.mac.as_deref())?;
+    let note = payload.note.unwrap_or_default().trim().to_string();
+    if note.chars().count() > 64 || note.chars().any(|c| c.is_control()) {
+        return Err(bad_request("备注需不超过 64 个字符且不含控制字符"));
+    }
+    if mac.is_none() && note.is_empty() {
+        return Err(bad_request("请至少填写 MAC 或备注之一"));
+    }
+    let store = state.monitor.store.clone();
+    let ip = ip.to_string();
+    tokio::task::spawn_blocking(move || store.upsert_label(&ip, mac.as_deref(), &note))
+        .await
+        .map_err(|err| anyhow::anyhow!("保存 IP 备注任务失败: {err}"))??;
+    Ok(Json(json!({ "ok": true, "message": "IP 备注已保存" })))
+}
+
+async fn delete_label(
+    State(state): State<AppState>,
+    Path(ip): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let ip = ip.trim();
+    if ip.parse::<std::net::IpAddr>().is_err() {
+        return Err(bad_request(format!("非法 IP 地址: {ip}")));
+    }
+    let store = state.monitor.store.clone();
+    let ip = ip.to_string();
+    tokio::task::spawn_blocking(move || store.delete_label(&ip))
+        .await
+        .map_err(|err| anyhow::anyhow!("删除 IP 备注任务失败: {err}"))??;
+    Ok(Json(json!({ "ok": true, "message": "IP 备注已删除" })))
 }
 
 async fn ws_handler(

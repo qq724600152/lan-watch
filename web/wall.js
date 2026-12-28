@@ -23,6 +23,11 @@
   let reqSeq = 0;
   let snapSeq = 0;
   let gridKey = '';
+  let fullscreenMode = 'live'; // 网格独立全屏：live=动态实时滚动，play=自动递增轮播
+  let playWindow = 'live'; // 30 / 60 / 360 / live
+  let scrollTimer = null;
+  let liveScrollPaused = false;
+  let pendingPlayAfterFetch = false;
   const slotEls = new Map();
   const rowMap = new Map();
   const usageCache = new Map();
@@ -112,7 +117,10 @@
     if (cellSize > 0) return cellSize;
     const scroll = $('grid-scroll');
     const availW = Math.max(280, (scroll?.clientWidth || window.innerWidth - 48) - 24);
-    const availH = Math.max(180, Math.floor(window.innerHeight * 0.42));
+    const availH = Math.max(
+      180,
+      Math.floor(window.innerHeight * (isGridFullscreen() ? 0.72 : 0.42))
+    );
     const maxSlots = Math.max(1, ...domains.map((d) => (d.slots || []).length));
     const cols = Math.max(6, Math.min(64, Math.round(Math.sqrt(maxSlots * availW / availH))));
     const rows = Math.ceil(maxSlots / cols);
@@ -199,13 +207,14 @@
       const when = info.idx >= 0 ? fmtAgo(buckets[info.idx], toTs) : '';
       const state = v === 1 ? 'on' : v === 2 ? 'off' : 'unknown';
       const quiet = onlyChange && !justOn && !justOff && !diffUp && !diffDown;
-      const host = entry.slot.hostname || entry.slot.mac || '';
+      // 有备注时优先显示名字备注，不再显示 MAC；格子主体突出变化标记与备注。
+      const host = entry.slot.note || entry.slot.hostname || entry.slot.mac || '';
       const sig = [state, justOn, justOff, diffUp, diffDown, macChanged, recentOff,
         showChange ? when : '', host, quiet].join('|');
       if (entry.sig !== sig) {
         entry.sig = sig;
         const el = entry.el;
-        el.className = `wall-slot ${state}${quiet ? ' quiet' : ''}${diffUp ? ' diff-up' : ''}${diffDown ? ' diff-down' : ''}`;
+        el.className = `wall-slot ${state}${quiet ? ' quiet' : ''}${diffUp ? ' diff-up' : ''}${diffDown ? ' diff-down' : ''}${entry.slot.note ? ' has-note' : ''}`;
         el.querySelector('.host').textContent = host;
         el.querySelector('.when').textContent = showChange ? (when ? `变动 ${when}` : '') : '';
         const flags = [];
@@ -386,10 +395,16 @@
     $('wall-live').classList.toggle('paused', !on && !playing);
     $('wall-live-text').textContent = on ? '跟随当前' : playing ? '轮播中' : '已定格';
   }
-  // 无人值守大屏的 30 秒周期刷新与跟随/轮播状态解耦：轮播或拖动时间轴后仍持续更新。
+  // 无人值守大屏的周期刷新与跟随/轮播状态解耦；网格独立全屏实时模式下加快到 10 秒。
+  function isGridFullscreen() {
+    const box = $('wall-groups');
+    return document.fullscreenElement === box || box.classList.contains('grid-fs-fallback');
+  }
   function startRefresh() {
     clearInterval(refreshTimer);
-    refreshTimer = setInterval(() => { if (!playing) fetchAll(); }, 30_000);
+    const interval = isGridFullscreen() && fullscreenMode === 'live' && playWindow === 'live'
+      ? 10_000 : 30_000;
+    refreshTimer = setInterval(() => { if (!playing) fetchAll(); }, interval);
   }
   function stopPlay() {
     playing = false;
@@ -410,12 +425,79 @@
     const speed = num($('play-speed').value, 400);
     clearInterval(playTimer);
     playTimer = setInterval(() => {
-      if (cursor >= occupancy.buckets.length - 1) { stopPlay(); return; }
-      cursor++;
+      // 轮播到末尾自动回到起点，适配无人值守大屏持续播放。
+      cursor = cursor >= occupancy.buckets.length - 1 ? 0 : cursor + 1;
       updateGrid(true);
       renderTrend();
       updateKpis();
     }, speed);
+  }
+  function stopLiveScroll() {
+    clearInterval(scrollTimer);
+    scrollTimer = null;
+    liveScrollPaused = false;
+  }
+  function startLiveScroll() {
+    stopLiveScroll();
+    const box = $('wall-groups');
+    scrollTimer = setInterval(() => {
+      if (liveScrollPaused || !isGridFullscreen()) return;
+      const max = box.scrollHeight - box.clientHeight;
+      if (max <= 4) return;
+      box.scrollTop = box.scrollTop >= max - 1 ? 0 : Math.min(max, box.scrollTop + 2);
+    }, 40);
+  }
+  function syncRangeChips() {
+    document.querySelectorAll('#range-chips button').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.minutes) === rangeMinutes);
+    });
+    document.querySelectorAll('#bucket-chips button').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.bucket) === bucketSecs);
+    });
+  }
+  function applyPlayWindow(win) {
+    playWindow = win;
+    if (win === 'live') {
+      pendingPlayAfterFetch = false;
+      setFollow(true);
+      fetchAll();
+      return;
+    }
+    rangeMinutes = Number(win);
+    bucketSecs = rangeMinutes <= 60 ? 300 : 900;
+    syncRangeChips();
+    if (fullscreenMode === 'play') {
+      pendingPlayAfterFetch = true;
+      fetchData();
+      fetchSnapshot();
+    } else {
+      pendingPlayAfterFetch = false;
+      setFollow(true);
+      fetchAll();
+    }
+  }
+  // 网格独立全屏后按所选模式自动进入实时滚动或递增轮播。
+  function applyFullscreenMode() {
+    const box = $('wall-groups');
+    const inGridFs = isGridFullscreen();
+    if (!inGridFs) {
+      stopLiveScroll();
+      if (playing) stopPlay();
+      startRefresh();
+      return;
+    }
+    if (fullscreenMode === 'play') {
+      stopLiveScroll();
+      if (playWindow === 'live') startPlay();
+      else applyPlayWindow(playWindow);
+    } else {
+      stopPlay();
+      setFollow(true);
+      startLiveScroll();
+      if (playWindow !== 'live') applyPlayWindow(playWindow);
+      else fetchAll();
+    }
+    startRefresh();
   }
   function jumpChange(dir) {
     const up = occupancy?.bucket_up || [], down = occupancy?.bucket_down || [];
@@ -441,6 +523,10 @@
       if (follow) cursor = Math.max(0, (data.buckets?.length || 1) - 1);
       cursor = Math.min(cursor, Math.max(0, (data.buckets?.length || 1) - 1));
       renderAll(false);
+      if (pendingPlayAfterFetch) {
+        pendingPlayAfterFetch = false;
+        startPlay();
+      }
     } catch (err) {
       console.error('获取大屏占用变化失败:', err);
       $('wall-live').classList.add('offline');
@@ -506,7 +592,9 @@
       `<div class="row"><span>当前时间片状态</span><b>${state}（${esc(fmtFull(occupancy?.buckets?.[cursor]))}）</b></div>` +
       `<div class="row"><span>最近变动时间</span><b>${esc(changeAt)}</b></div>` +
       `<div class="row"><span>区间波动次数 / 在线率</span><b>${rowChangeInfo(entry.ip, cells, (occupancy?.buckets?.length || 1) - 1).changes} 次 / ${occupancyRate(row).toFixed(1)}%</b></div>` +
-      (entry.slot.mac ? `<div class="row"><span>MAC</span><b class="mono">${esc(entry.slot.mac)}</b></div>` : '') +
+      (entry.slot.note
+        ? `<div class="row"><span>备注</span><b style="color:var(--cyan)">${esc(entry.slot.note)}</b></div>`
+        : (entry.slot.mac ? `<div class="row"><span>MAC</span><b class="mono">${esc(entry.slot.mac)}</b></div>` : '')) +
       (entry.slot.hostname ? `<div class="row"><span>主机名</span><b>${esc(entry.slot.hostname)}</b></div>` : '') +
       (entry.slot.recent_mac_change ? '<div class="row"><span>48h MAC/设备变化</span><b style="color:var(--violet)">是</b></div>' : '') +
       (entry.slot.recent_offline ? '<div class="row"><span>刚离线标记</span><b style="color:var(--amber)">30 分钟内</b></div>' : '');
@@ -516,7 +604,8 @@
     const top = Math.min(event.clientY + 14, window.innerHeight - tip.offsetHeight - 12);
     tip.style.left = `${Math.max(8, left)}px`;
     tip.style.top = `${Math.max(8, top)}px`;
-    // 懒加载 MAC 变化明细，追加到悬浮卡片
+    // 懒加载 MAC 变化明细；配置了名字备注时不再展示 MAC 明细，突出变化与备注。
+    if (entry.slot.note) return;
     fetchUsage(entry.ip).then((usage) => {
       if (tip.hidden || tip.dataset.ip !== entry.ip) return;
       const changes = [];
@@ -542,6 +631,8 @@
       document.querySelectorAll('#range-chips button').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       rangeMinutes = Number(btn.dataset.minutes);
+      playWindow = 'live';
+      $('wall-play-window').value = 'live';
       fetchData();
     });
     $('bucket-chips').addEventListener('click', (e) => {
@@ -550,6 +641,8 @@
       document.querySelectorAll('#bucket-chips button').forEach((b) => b.classList.remove('active'));
       btn.classList.add('active');
       bucketSecs = Number(btn.dataset.bucket);
+      playWindow = 'live';
+      $('wall-play-window').value = 'live';
       fetchData();
     });
     $('wall-domain').addEventListener('change', (e) => {
@@ -572,6 +665,48 @@
       if (document.fullscreenElement) document.exitFullscreen();
       else document.documentElement.requestFullscreen?.();
     });
+    const enterGridFs = async () => {
+      const box = $('wall-groups');
+      try {
+        await box.requestFullscreen();
+      } catch (_) {
+        // 内嵌浏览器 / iframe 可能拒绝原生全屏，退化为覆盖视口的沉浸式网格全屏。
+        box.classList.add('grid-fs-fallback');
+        $('btn-grid-fullscreen').textContent = '退出全屏';
+        gridKey = '';
+        renderAll(false);
+        applyFullscreenMode();
+      }
+    };
+    const exitGridFs = () => {
+      const box = $('wall-groups');
+      if (document.fullscreenElement === box) {
+        document.exitFullscreen();
+      } else {
+        box.classList.remove('grid-fs-fallback');
+        $('btn-grid-fullscreen').textContent = '全屏网格';
+        gridKey = '';
+        renderAll(false);
+        applyFullscreenMode();
+      }
+    };
+    $('btn-grid-fullscreen').addEventListener('click', () => {
+      if (isGridFullscreen()) exitGridFs();
+      else enterGridFs();
+    });
+    $('wall-fullscreen-mode').addEventListener('change', (e) => {
+      fullscreenMode = e.target.value;
+      if (isGridFullscreen()) applyFullscreenMode();
+    });
+    $('wall-play-window').addEventListener('change', (e) => applyPlayWindow(e.target.value));
+    document.addEventListener('fullscreenchange', () => {
+      const inGridFs = isGridFullscreen();
+      $('btn-grid-fullscreen').textContent = inGridFs ? '退出全屏' : '全屏网格';
+      if (inGridFs) { gridKey = ''; renderAll(false); }
+      applyFullscreenMode();
+    });
+    $('wall-groups').addEventListener('mouseenter', () => { liveScrollPaused = true; });
+    $('wall-groups').addEventListener('mouseleave', () => { liveScrollPaused = false; });
     document.addEventListener('keydown', (e) => {
       if (e.ctrlKey || e.altKey || e.metaKey) return;
       const tag = document.activeElement?.tagName;

@@ -72,6 +72,20 @@
           <option value="72">大格 72px</option>
         </select>
       </div>
+      <div class="group">
+        <span class="label">网格全屏</span>
+        <select id="wall-fullscreen-mode" title="网格独立全屏时的展示方式">
+          <option value="live" selected>动态实时滚动</option>
+          <option value="play">自动递增轮播</option>
+        </select>
+        <select id="wall-play-window" title="轮播 / 实时时段">
+          <option value="30">30 分钟</option>
+          <option value="60">1 小时</option>
+          <option value="360">6 小时</option>
+          <option value="live" selected>实时</option>
+        </select>
+        <button class="btn" id="btn-grid-fullscreen" title="仅网格区域独立全屏">全屏网格</button>
+      </div>
       <div class="group toggles">
         <label class="inline-check"><input type="checkbox" id="show-change" checked> 显示变动时间</label>
         <label class="inline-check"><input type="checkbox" id="only-change"> 仅突出变化</label>

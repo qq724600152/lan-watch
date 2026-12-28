@@ -85,8 +85,11 @@ html { scrollbar-color: #33405c transparent; }
 .wall-slot .host { font-size: clamp(8px, calc(var(--cell, 52px) * .18), 10px); color: #c3cee0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wall-slot .meta { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: clamp(8px, calc(var(--cell, 52px) * .18), 10px); color: var(--muted); }
 .wall-cells.compact .wall-slot .when { display: none; }
-.wall-cells.dense .wall-slot .host,
 .wall-cells.dense .wall-slot .meta { display: none; }
+/* 紧凑格下优先保留变化标记与名字备注，隐藏普通 MAC/主机名行 */
+.wall-cells.dense .wall-slot:not(.has-note) .host { display: none; }
+.wall-cells.dense .wall-slot.has-note .ip { display: none; }
+.wall-cells.dense .wall-slot.has-note .host { display: block; font-size: 9px; font-weight: 650; }
 .wall-cells.dense .wall-slot .flags .flag:not(.on):not(.off) { display: none; }
 .wall-cells.dense .wall-slot .flag { font-size: 8px; padding: 0 2px; }
 .wall-slot .when { font-variant-numeric: tabular-nums; color: #dbe5f5; }
@@ -116,6 +119,15 @@ html { scrollbar-color: #33405c transparent; }
   .wall-slot { transition: none; }
 }
 .wall-empty { color: var(--muted); text-align: center; padding: 40px 12px; font-size: 13px; }
+/* 网格区域独立全屏：隐藏其它控件，网格铺满视口并可滚动 */
+#wall-groups:fullscreen,
+#wall-groups.grid-fs-fallback {
+  width: 100vw; height: 100vh; box-sizing: border-box; overflow: auto;
+  background: var(--bg); padding: 16px 24px 32px; scrollbar-color: #33405c transparent;
+}
+#wall-groups.grid-fs-fallback { position: fixed; inset: 0; z-index: 180; }
+#wall-groups:fullscreen .wall-group,
+#wall-groups.grid-fs-fallback .wall-group { margin-bottom: 24px; }
 
 .timeline-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
 .play-controls { display: flex; align-items: center; gap: 8px; }
