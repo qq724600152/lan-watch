@@ -174,10 +174,16 @@
     });
     // 详情弹窗初始为 hidden，0×0 初始化会有警告；改为首次打开详情时懒初始化。
     let raf = 0;
-    window.addEventListener('resize', () => {
+    let gridTimer = 0;
+    const relayout = () => {
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(resizeCharts);
-    });
+      // 视口宽高或横竖屏变化时重算自适应列数与格子尺寸，保持网格铺满。
+      clearTimeout(gridTimer);
+      gridTimer = setTimeout(() => { if (rawSnapshot) renderGrid(rawSnapshot); }, 140);
+    };
+    window.addEventListener('resize', relayout);
+    window.addEventListener('orientationchange', relayout);
     if (typeof ResizeObserver !== 'undefined') {
       let roTimer = 0;
       const ro = new ResizeObserver(() => {
@@ -612,6 +618,26 @@
     tip.style.top = `${Math.max(8, top)}px`;
   }
 
+  // 按视口可用宽高与横竖屏计算列数与格子宽高，横竖屏均尽量铺满且不过度放大。
+  function gridLayout(slotsLength, configuredCols) {
+    const container = $('ip-grid');
+    const availW = Math.max(240, (container?.clientWidth || window.innerWidth - 40) - 4);
+    const top = container?.getBoundingClientRect().top || 220;
+    const availH = Math.max(160, window.innerHeight - top - 24);
+    const portrait = window.innerHeight > window.innerWidth;
+    const gap = portrait ? 3 : 4;
+    const maxCell = portrait ? 52 : 60;
+    const cols = configuredCols > 0
+      ? configuredCols
+      : Math.max(6, Math.min(96, Math.round(Math.sqrt(slotsLength * availW / availH))));
+    const rows = Math.ceil(slotsLength / cols);
+    const rawW = (availW - (cols - 1) * gap) / cols;
+    const rawH = (availH - (rows - 1) * gap) / Math.max(1, rows);
+    const slotW = Math.max(14, Math.min(maxCell, Math.floor(rawW)));
+    const slotH = Math.max(14, Math.min(maxCell, Math.floor(rawH)));
+    return { cols, gap, slotW, slotH, cell: Math.min(slotW, slotH) };
+  }
+
   function renderGrid(data) {
     const container = $('ip-grid');
     if (!container || !data) return;
@@ -670,12 +696,19 @@
         title.hidden = domains.length <= 1;
         const nextTitle = `${domain.name} · ${slots.length} 个槽位${domain.slots_truncated ? '（已截断）' : ''}`;
         if (title.textContent !== nextTitle) title.textContent = nextTitle;
-        const cols = configuredCols > 0
-          ? configuredCols
-          : Math.max(8, Math.min(48, Math.ceil(Math.sqrt(slots.length))));
-        if (cells.dataset.cols !== String(cols)) {
+        const { cols, gap, slotW, slotH, cell } = gridLayout(slots.length, configuredCols);
+        const cellsClass = `ip-cells${cell < 26 ? ' dense' : cell < 38 ? ' compact' : ''}`;
+        if (cells.className !== cellsClass) cells.className = cellsClass;
+        const sizeKey = `${cols}|${slotW}|${slotH}|${gap}`;
+        if (cells.dataset.size !== sizeKey) {
+          cells.dataset.size = sizeKey;
           cells.dataset.cols = String(cols);
+          cells.dataset.cell = String(cell);
           cells.style.setProperty('--cols', cols);
+          cells.style.setProperty('--slot-w', `${slotW}px`);
+          cells.style.setProperty('--slot-h', `${slotH}px`);
+          cells.style.setProperty('--cell', `${cell}px`);
+          cells.style.setProperty('--gap', `${gap}px`);
         }
         // 新创建的 group 尚未挂载时必须插入容器：此时 previousElementSibling 为 null，
         // 若只比较兄弟节点会与 prev=null 相等而漏插，导致整个网格为空。

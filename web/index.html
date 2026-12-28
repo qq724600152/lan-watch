@@ -37,12 +37,12 @@
       </div>
     </header>
 
-    <section class="kpis">
-      <div class="kpi"><div class="kpi-label">在线设备</div><div class="kpi-value green" id="kpi-online">0</div><div class="kpi-sub" id="kpi-online-sub">--</div></div>
-      <div class="kpi"><div class="kpi-label">已发现设备</div><div class="kpi-value" id="kpi-total">0</div><div class="kpi-sub">扫描目标 <span id="kpi-targets">0</span> 个 IP</div></div>
-      <div class="kpi"><div class="kpi-label">当前在线率</div><div class="kpi-value cyan" id="kpi-rate">0%</div><div class="kpi-sub">基于本轮探测结果</div></div>
-      <div class="kpi"><div class="kpi-label">累计在线时长</div><div class="kpi-value violet" id="kpi-uptime">0h</div><div class="kpi-sub">全部设备合计</div></div>
-      <div class="kpi"><div class="kpi-label">扫描耗时 / 周期</div><div class="kpi-value amber" id="kpi-duration">0ms</div><div class="kpi-sub">第 <span id="kpi-cycle">0</span> 轮 · <span id="kpi-interval">0</span>s 间隔</div></div>
+    <section class="kpis" aria-label="核心状态指标">
+      <div class="kpi kpi-primary"><div class="kpi-label">在线设备</div><div class="kpi-value green" id="kpi-online">0</div><div class="kpi-sub" id="kpi-online-sub">--</div></div>
+      <div class="kpi kpi-primary"><div class="kpi-label">已发现设备</div><div class="kpi-value" id="kpi-total">0</div><div class="kpi-sub">扫描目标 <span id="kpi-targets">0</span> 个 IP</div></div>
+      <div class="kpi kpi-primary"><div class="kpi-label">当前在线率</div><div class="kpi-value cyan" id="kpi-rate">0%</div><div class="kpi-sub">基于本轮探测结果</div></div>
+      <div class="kpi kpi-secondary"><div class="kpi-label">累计在线时长</div><div class="kpi-value violet" id="kpi-uptime">0h</div><div class="kpi-sub">全部设备合计</div></div>
+      <div class="kpi kpi-secondary"><div class="kpi-label">扫描耗时 / 周期</div><div class="kpi-value amber" id="kpi-duration">0ms</div><div class="kpi-sub">第 <span id="kpi-cycle">0</span> 轮 · <span id="kpi-interval">0</span>s 间隔</div></div>
     </section>
 
     <section class="card grid-card">
@@ -52,11 +52,12 @@
           <span class="hint">每格 = 网段内一个 IP，三条竖条独立显示：① 状态 绿=在线 / 红=离线 / 灰=未发现　② 方式 青绿=ICMP / 蓝=TCP / 紫=主动ARP　③ 近期 橙=刚离线 30 分钟内 / 白=48 小时内 MAC/设备变化；④ 橙红闪烁=IP/MAC 绑定不符；悬浮看详情，点击看历史（可开启「点击格子编辑备注」）</span>
         </div>
         <div class="filters">
-          <select id="grid-cols" title="每行格子数">
+          <select id="grid-cols" title="每行格子数（自适应铺满会按视口宽高与横竖屏自动计算）">
+            <option value="0" selected>自适应铺满</option>
             <option value="16">16 列</option>
-            <option value="24" selected>24 列</option>
+            <option value="24">24 列</option>
             <option value="32">32 列</option>
-            <option value="0">自适应</option>
+            <option value="48">48 列</option>
           </select>
           <select id="grid-filter" title="高亮筛选">
             <option value="all">全部 IP</option>
