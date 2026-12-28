@@ -6,7 +6,18 @@ APP_DIR="${TRIM_APPDEST:-$PWD}"
 PKG_VAR="${TRIM_PKGVAR:-$PWD}"
 PKG_ETC="${TRIM_PKGETC:-$PKG_VAR/etc}"
 PKG_TMP="${TRIM_PKGTMP:-$PKG_VAR/tmp}"
+fail() {
+    echo "[lan-watch] 安装初始化失败: $1" >&2
+    exit 1
+}
+
 PORT="${TRIM_SERVICE_PORT:-8787}"
+case "${PORT}" in
+    ''|*[!0-9]*) fail "无效的 TRIM_SERVICE_PORT=${PORT}" ;;
+esac
+if [ "${PORT}" -lt 1 ] || [ "${PORT}" -gt 65535 ]; then
+    fail "TRIM_SERVICE_PORT 超出端口范围: ${PORT}"
+fi
 CFG="$PKG_ETC/config.toml"
 DATA_DIR="$PKG_VAR/data"
 TPL="$APP_DIR/config.toml"
@@ -15,12 +26,8 @@ sed_escape() {
     printf '%s' "$1" | sed -e 's/[\\&|"]/\\&/g'
 }
 
-fail() {
-    echo "[lan-watch] 安装初始化失败: $1" >&2
-    exit 1
-}
-
 mkdir -p "$PKG_ETC" "$DATA_DIR" "$PKG_TMP" || fail "无法创建配置/数据目录"
+chmod 700 "$DATA_DIR" 2>/dev/null || true
 chmod +x "$APP_DIR/lan-watch-x86_64" 2>/dev/null || true
 
 if [ ! -f "$CFG" ]; then
@@ -40,4 +47,5 @@ if [ ! -f "$CFG" ]; then
     fi
     mv -f "$CFG_TMP" "$CFG" || { rm -f "$CFG_TMP"; fail "无法提交初始配置"; }
 fi
+chmod 600 "$CFG" 2>/dev/null || true
 exit 0

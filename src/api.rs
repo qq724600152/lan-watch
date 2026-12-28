@@ -3,7 +3,7 @@ use crate::config::{Config, ConfigPatch};
 use crate::monitor::{Monitor, Snapshot, WsMessage};
 use crate::store::EventDto;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
@@ -20,12 +20,17 @@ pub struct AppState {
     pub monitor: Arc<Monitor>,
     pub auth: Arc<Auth>,
     pub config_path: Arc<PathBuf>,
+    /// 命令行临时覆盖的字段，Web 保存时不得写回 config.toml。
+    pub cli_overrides: Arc<Vec<&'static str>>,
+    /// 并发 WebSocket 连接上限，防止已登录会话恶意开连耗尽 FD/内存。
+    pub ws_gate: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct Credentials {
     pub username: String,
     pub password: String,
+    pub setup_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +135,7 @@ pub fn router(state: AppState) -> Router {
         .route("/labels.js", get(labels_js))
         .route("/labels.css", get(labels_css))
         .merge(guarded)
+        .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(from_fn(security_headers))
         .with_state(state)
 }
@@ -150,9 +156,14 @@ async fn security_headers(request: Request, next: Next) -> Response {
         header::HeaderName::from_static("referrer-policy"),
         header::HeaderValue::from_static("same-origin"),
     );
+    // 前端全部为外链静态资源、无内联脚本/样式；收紧 CSP 作为 XSS 纵深防御。
     headers.insert(
         header::HeaderName::from_static("content-security-policy"),
-        header::HeaderValue::from_static("frame-ancestors 'none'"),
+        header::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; \
+             img-src 'self' data:; connect-src 'self' ws: wss:; \
+             base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
     );
     response
 }
@@ -166,6 +177,10 @@ fn auth_error(err: AuthError) -> ApiError {
         },
         AuthError::Conflict(msg) => ApiError {
             status: StatusCode::CONFLICT,
+            message: msg,
+        },
+        AuthError::Busy(msg) => ApiError {
+            status: StatusCode::TOO_MANY_REQUESTS,
             message: msg,
         },
         AuthError::Internal(err) => ApiError::from(err),
@@ -250,10 +265,17 @@ async fn setup(
     State(state): State<AppState>,
     Json(body): Json<Credentials>,
 ) -> ApiResult<(StatusCode, [(header::HeaderName, String); 1], Json<Value>)> {
-    let session = state
-        .auth
-        .setup(&body.username, &body.password)
-        .map_err(auth_error)?;
+    // Argon2 与门闩等待放到 blocking 池，避免打满 Tokio worker 导致全站无响应。
+    let auth = state.auth.clone();
+    let username = body.username.clone();
+    let password = body.password.clone();
+    let setup_token = body.setup_token.clone();
+    let session = tokio::task::spawn_blocking(move || {
+        auth.setup_with_token(&username, &password, setup_token.as_deref())
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("首装任务异常: {err}"))?
+    .map_err(auth_error)?;
     Ok((
         StatusCode::CREATED,
         [(header::SET_COOKIE, auth::cookie_header(&session))],
@@ -265,9 +287,12 @@ async fn login(
     State(state): State<AppState>,
     Json(body): Json<Credentials>,
 ) -> ApiResult<([(header::HeaderName, String); 1], Json<Value>)> {
-    let session = state
-        .auth
-        .login(&body.username, &body.password)
+    let auth = state.auth.clone();
+    let username = body.username.clone();
+    let password = body.password.clone();
+    let session = tokio::task::spawn_blocking(move || auth.login(&username, &password))
+        .await
+        .map_err(|err| anyhow::anyhow!("登录任务异常: {err}"))?
         .map_err(auth_error)?;
     Ok((
         [(header::SET_COOKIE, auth::cookie_header(&session))],
@@ -280,7 +305,11 @@ async fn logout(
     headers: HeaderMap,
 ) -> ApiResult<([(header::HeaderName, String); 1], Json<Value>)> {
     if let Some(token) = auth::cookie_token(&headers) {
-        state.auth.logout(&token).map_err(ApiError::from)?;
+        let auth = state.auth.clone();
+        tokio::task::spawn_blocking(move || auth.logout(&token))
+            .await
+            .map_err(|err| anyhow::anyhow!("注销任务异常: {err}"))?
+            .map_err(ApiError::from)?;
     }
     Ok((
         [(header::SET_COOKIE, auth::clear_cookie_header())],
@@ -385,7 +414,10 @@ async fn snapshot(State(state): State<AppState>) -> ApiResult<Json<Snapshot>> {
 }
 
 async fn devices(State(state): State<AppState>) -> ApiResult<Json<Value>> {
-    let devices = state.monitor.store.list_devices()?;
+    let store = state.monitor.store.clone();
+    let devices = tokio::task::spawn_blocking(move || store.list_devices())
+        .await
+        .map_err(|err| anyhow::anyhow!("设备列表查询任务失败: {err}"))??;
     Ok(Json(json!({ "devices": devices })))
 }
 
@@ -395,10 +427,12 @@ async fn events(
 ) -> ApiResult<Json<Value>> {
     let limit = query.limit.unwrap_or(200).clamp(1, 10_000);
     let hours = query.hours.unwrap_or(24).clamp(1, 24 * 365);
-    let rows: Vec<EventDto> = state.monitor.store.events(
-        limit,
-        state.monitor.store.now_monotonic() - hours as i64 * 3_600_000,
-    )?;
+    let store = state.monitor.store.clone();
+    let rows: Vec<EventDto> = tokio::task::spawn_blocking(move || {
+        store.events(limit, store.now_monotonic() - hours as i64 * 3_600_000)
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("事件查询任务失败: {err}"))??;
     Ok(Json(json!({ "events": rows })))
 }
 
@@ -411,7 +445,11 @@ async fn device_history(
         return Err(bad_request("非法 IP 地址"));
     }
     let limit = query.limit.unwrap_or(500).clamp(1, 10_000);
-    let rows = state.monitor.store.device_events(&ip, limit)?;
+    let store = state.monitor.store.clone();
+    let ip_for_query = ip.clone();
+    let rows = tokio::task::spawn_blocking(move || store.device_events(&ip_for_query, limit))
+        .await
+        .map_err(|err| anyhow::anyhow!("设备历史查询任务失败: {err}"))??;
     Ok(Json(json!({ "ip": ip, "events": rows })))
 }
 
@@ -424,7 +462,11 @@ async fn device_usage(
         return Err(bad_request("非法 IP 地址"));
     }
     let limit = query.limit.unwrap_or(200).clamp(1, 2000);
-    let rows = state.monitor.store.device_usage(&ip, limit)?;
+    let store = state.monitor.store.clone();
+    let ip_for_query = ip.clone();
+    let rows = tokio::task::spawn_blocking(move || store.device_usage(&ip_for_query, limit))
+        .await
+        .map_err(|err| anyhow::anyhow!("设备使用区间查询任务失败: {err}"))??;
     Ok(Json(json!({ "ip": ip, "usage": rows })))
 }
 
@@ -439,6 +481,9 @@ async fn update_config(
             }
         }
     }
+    patch
+        .validate_bounds()
+        .map_err(|err| bad_request(err.to_string()))?;
     let file_patch = patch.clone();
     let retention_changed = patch.history_retention_days.is_some();
     let mut cfg = state.monitor.config.write().await;
@@ -449,7 +494,7 @@ async fn update_config(
     patch.apply(&mut next);
     next.validate()
         .map_err(|err| bad_request(err.to_string()))?;
-    Config::save_patch(&state.config_path, &next, &file_patch)?;
+    Config::save_patch_filtered(&state.config_path, &next, &file_patch, &state.cli_overrides)?;
     *cfg = next;
     let retention = cfg.history_retention_days;
     drop(cfg);
@@ -636,12 +681,26 @@ async fn ws_handler(
     headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Response {
+    let Ok(permit) = state.ws_gate.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "实时连接数已达上限，请稍后重试" })),
+        )
+            .into_response();
+    };
     // 握手时已由 auth_and_csrf_guard 鉴权；把请求头带给连接循环，
     // 用于会话过期 / 在别处登出后的周期性复核。
-    ws.on_upgrade(move |socket| handle_socket(socket, state, headers))
+    ws.max_frame_size(64 * 1024)
+        .max_message_size(256 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, state, headers, permit))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, headers: HeaderMap) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    state: AppState,
+    headers: HeaderMap,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let mut rx = state.monitor.tx.subscribe();
     // 每 2 秒复核一次会话：升级后的 WebSocket 不能永久绕过登录态，
     // 注销/过期后最多 2 秒断开，不再有最长 30 秒的数据推送窗口。

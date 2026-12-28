@@ -153,16 +153,24 @@ impl Prober {
             if !settings.enable_tcp || settings.ports.is_empty() {
                 return (None, Vec::new());
             }
-            // 全局门闩限制在途 TCP 连接数，避免高 concurrency × 多端口时 EMFILE 误判离线。
-            let Ok(_permit) = gate.acquire().await else {
-                return (None, Vec::new());
-            };
+            // 门闩按「单个在途 TCP 连接」而非「单个 IP」获取，
+            // 否则 concurrency × ports 仍会突破最大 socket 数并触发 EMFILE 误判离线。
             let probes = settings.ports.iter().map(|port| {
+                let gate = gate.clone();
                 let addr = SocketAddr::new(ip, *port);
                 async move {
+                    let Ok(permit) = gate.acquire().await else {
+                        return None;
+                    };
                     let started = Instant::now();
-                    match tokio::time::timeout(settings.tcp_timeout, TcpStream::connect(addr)).await
-                    {
+                    let result = tokio::time::timeout(settings.tcp_timeout, async move {
+                        let stream = TcpStream::connect(addr).await;
+                        // 连接一旦完成立即释放门闩，避免占着额度统计耗时。
+                        drop(permit);
+                        stream
+                    })
+                    .await;
+                    match result {
                         Ok(Ok(_stream)) => Some((*port, started.elapsed().as_secs_f64() * 1000.0)),
                         _ => None,
                     }

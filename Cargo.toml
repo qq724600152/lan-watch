@@ -1,6 +1,6 @@
 [package]
 name = "lan-watch"
-version = "0.1.9"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -27,5 +27,5 @@ tower-http = { version = "0.7.1", features = ["cors"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

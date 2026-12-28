@@ -33,33 +33,17 @@ const MAX_CLOCK_STEP_MS: i64 = 300_000;
 /// 全局同时在途的 Argon2 计算上限，防止大量不同用户名打满 CPU。
 const MAX_CONCURRENT_HASHES: usize = 2;
 
+/// 非阻塞 Argon2 并发门闩：拿不到许可立即返回 Busy，绝不挂起 Tokio worker 或阻塞线程。
 struct HashLimiter {
-    active: Mutex<usize>,
-    ready: std::sync::Condvar,
-}
-
-struct HashPermit(Arc<HashLimiter>);
-
-impl Drop for HashPermit {
-    fn drop(&mut self) {
-        if let Ok(mut active) = self.0.active.lock() {
-            *active = active.saturating_sub(1);
-            self.0.ready.notify_one();
-        }
-    }
+    sem: Arc<tokio::sync::Semaphore>,
 }
 
 impl HashLimiter {
-    fn acquire(self: &Arc<Self>) -> HashPermit {
-        let mut active = self.active.lock().unwrap_or_else(|err| err.into_inner());
-        while *active >= MAX_CONCURRENT_HASHES {
-            active = self
-                .ready
-                .wait(active)
-                .unwrap_or_else(|err| err.into_inner());
-        }
-        *active += 1;
-        HashPermit(self.clone())
+    fn try_acquire(self: &Arc<Self>) -> Result<tokio::sync::OwnedSemaphorePermit, AuthError> {
+        self.sem
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AuthError::Busy("认证请求过于繁忙，请稍后再试".into()))
     }
 }
 
@@ -76,6 +60,8 @@ pub struct AuthStatus {
     pub authenticated: bool,
     pub username: Option<String>,
     pub expires_at: Option<i64>,
+    /// 对外监听时需要一次性引导令牌才能创建首个管理员，防止同网段抢注。
+    pub setup_token_required: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +78,8 @@ pub enum AuthError {
     Unauthorized(String),
     /// 资源已存在（409），可回显给前端。
     Conflict(String),
+    /// 认证并发打满，快速拒绝（429），避免阻塞服务线程。
+    Busy(String),
     /// 数据库/系统错误，仅写日志。
     Internal(anyhow::Error),
 }
@@ -124,14 +112,32 @@ pub struct Auth {
     last_cleanup: Arc<AtomicI64>,
     /// 会话单调时钟与上墙上钟观测值，防止校时导致会话集体失效或异常延期。
     last_ts: Arc<AtomicI64>,
-    last_wall_ms: Arc<AtomicI64>,
+    wall_clock: Arc<Mutex<(i64, Instant)>>,
     /// 登录失败计数（仅内存，不落库）：账号 -> 单账号门闩；条目数有上限。
     failures: Arc<Mutex<HashMap<String, Arc<Mutex<LoginGate>>>>>,
     hash_gate: Arc<HashLimiter>,
+    /// 对外监听首装引导令牌的 SHA-256；创建管理员后清空。
+    setup_token_hash: Arc<Mutex<Option<String>>>,
+    setup_token_path: Option<std::path::PathBuf>,
 }
 
+const SETUP_GATE_KEY: &str = "__setup_token__";
+
 impl Auth {
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
+    pub fn open(path: &Path, require_setup_token: bool) -> anyhow::Result<Self> {
+        Self::open_inner(path, require_setup_token, false)
+    }
+
+    #[cfg(test)]
+    fn open_for_test(path: &Path) -> anyhow::Result<Self> {
+        Self::open_inner(path, false, true)
+    }
+
+    fn open_inner(
+        path: &Path,
+        require_setup_token: bool,
+        suppress_setup_token_file: bool,
+    ) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -174,28 +180,111 @@ impl Auth {
                 |row| row.get(0),
             )
             .unwrap_or(0);
+        let mut setup_token_hash = None;
+        let mut setup_token_path = None;
+        if require_setup_token {
+            let user_count: i64 =
+                conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+            if user_count == 0 {
+                let mut bytes = [0u8; 32];
+                OsRng.fill_bytes(&mut bytes);
+                let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                if !suppress_setup_token_file {
+                    let token_path = path.with_extension("setup.token");
+                    write_protected_token(&token_path, &token)?;
+                    setup_token_path = Some(token_path.clone());
+                    tracing::warn!(
+                        "首次安装引导令牌（防同网段抢注管理员）: {token}；亦存放于 {}",
+                        token_path.display()
+                    );
+                }
+                setup_token_hash = Some(token_sha256(&token));
+            }
+        }
         let auth = Self {
             conn: Arc::new(Mutex::new(conn)),
             dummy_hash,
             last_cleanup: Arc::new(AtomicI64::new(0)),
             last_ts: Arc::new(AtomicI64::new(max_session_ts)),
-            last_wall_ms: Arc::new(AtomicI64::new(now_ms())),
+            wall_clock: Arc::new(Mutex::new((now_ms(), Instant::now()))),
             failures: Arc::new(Mutex::new(HashMap::new())),
             hash_gate: Arc::new(HashLimiter {
-                active: Mutex::new(0),
-                ready: std::sync::Condvar::new(),
+                sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HASHES)),
             }),
+            setup_token_hash: Arc::new(Mutex::new(setup_token_hash)),
+            setup_token_path,
         };
         let now = auth.now_monotonic();
         auth.cleanup_sessions(now)?;
         Ok(auth)
     }
 
+    pub fn setup_token_required(&self) -> bool {
+        self.setup_token_hash
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    /// 核对首装引导令牌；连续错误受单账号门闩限速，防止暴力猜测。
+    fn verify_setup_token(&self, token: Option<&str>) -> Result<(), AuthError> {
+        let expected = self
+            .setup_token_hash
+            .lock()
+            .map_err(|_| anyhow::anyhow!("引导令牌锁被占用"))?
+            .clone();
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let gate = self.gate_for(SETUP_GATE_KEY)?;
+        let mut state = gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("引导令牌门闩被占用"))?;
+        if state.failures >= MAX_LOGIN_FAILURES
+            && state
+                .last_failure
+                .is_some_and(|at| at.elapsed() < LOGIN_LOCKOUT)
+        {
+            return Err(AuthError::Unauthorized(
+                "引导令牌尝试过于频繁，请 1 分钟后再试".into(),
+            ));
+        }
+        let ok = token
+            .map(|t| token_sha256(t.trim()) == expected)
+            .unwrap_or(false);
+        if !ok {
+            state.failures = state.failures.saturating_add(1);
+            state.last_failure = Some(Instant::now());
+            return Err(AuthError::Unauthorized(
+                "首次安装引导令牌不正确，请查看启动日志或数据目录 setup.token".into(),
+            ));
+        }
+        state.failures = 0;
+        state.last_failure = None;
+        Ok(())
+    }
+
+    /// 受限墙上时钟：相对上次观测按真实流逝速率前进，额外容忍一次 MAX_CLOCK_STEP_MS
+    /// 校时步长；NTP 大幅前跳不会被逐次调用累积放大，回拨则不回退时钟。
+    fn bounded_wall(&self) -> i64 {
+        let Ok(mut clock) = self.wall_clock.lock() else {
+            return now_ms();
+        };
+        let wall = now_ms();
+        let instant = Instant::now();
+        let (prev_wall, prev_inst) = *clock;
+        let elapsed = instant.saturating_duration_since(prev_inst).as_millis() as i64;
+        let ceiling = prev_wall.saturating_add(elapsed.saturating_add(MAX_CLOCK_STEP_MS));
+        let next = wall.min(ceiling);
+        if next > prev_wall {
+            *clock = (next, instant);
+        }
+        next
+    }
+
     /// 会话时间戳单调递增且限制前跳步长，避免系统校时让会话失效或异常延期。
     pub fn now_monotonic(&self) -> i64 {
-        let prev_wall = self.last_wall_ms.fetch_max(now_ms(), Ordering::SeqCst);
-        let ceiling = prev_wall.saturating_add(MAX_CLOCK_STEP_MS);
-        let bounded = now_ms().min(ceiling);
+        let bounded = now_ms().min(self.bounded_wall());
         self.last_ts
             .fetch_max(bounded, Ordering::SeqCst)
             .max(bounded)
@@ -218,6 +307,7 @@ impl Auth {
             authenticated: session.is_some(),
             username: session.as_ref().map(|(u, _)| u.clone()),
             expires_at: session.map(|(_, e)| e),
+            setup_token_required: needs_setup && self.setup_token_required(),
         })
     }
 
@@ -263,8 +353,20 @@ impl Auth {
     }
 
     /// 首次安装创建管理员；已有账号时拒绝，避免覆盖或绕过。
+    #[cfg(test)]
     pub fn setup(&self, username: &str, password: &str) -> Result<Session, AuthError> {
+        self.setup_with_token(username, password, None)
+    }
+
+    /// 带一次性引导令牌的首装入口（对外监听时必须提供）。
+    pub fn setup_with_token(
+        &self,
+        username: &str,
+        password: &str,
+        setup_token: Option<&str>,
+    ) -> Result<Session, AuthError> {
         validate_credentials(username, password).map_err(AuthError::Invalid)?;
+        self.verify_setup_token(setup_token)?;
         {
             let conn = self
                 .conn
@@ -277,7 +379,7 @@ impl Auth {
         }
         // Argon2 在锁外计算，避免首次安装阻塞所有鉴权检查；
         // 插入前在锁内复查 COUNT，保留并发 setup 的原子性。
-        let _permit = self.hash_gate.acquire();
+        let _permit = self.hash_gate.try_acquire()?;
         let hash = hash_password(password)?;
         let now = self.now_monotonic();
         let conn = self
@@ -293,6 +395,13 @@ impl Auth {
             params![username.trim(), hash, now],
         )?;
         drop(conn);
+        // 管理员一旦建立，一次性引导令牌立即失效并删除磁盘明文。
+        if let Ok(mut guard) = self.setup_token_hash.lock() {
+            *guard = None;
+        }
+        if let Some(path) = &self.setup_token_path {
+            let _ = std::fs::remove_file(path);
+        }
         self.create_session(username.trim(), now)
     }
 
@@ -315,9 +424,19 @@ impl Auth {
                 .unwrap_or(false)
         });
         if failures.len() >= MAX_FAILURE_GATES {
-            return Err(AuthError::Unauthorized(
-                "登录尝试过于频繁，请稍后再试".into(),
-            ));
+            // 随机用户名洪泛不得阻断合法管理员登录：淘汰最久未活动的门闩。
+            let oldest = failures
+                .iter()
+                .min_by_key(|(_, gate)| {
+                    gate.lock()
+                        .ok()
+                        .and_then(|g| g.last_failure)
+                        .unwrap_or_else(Instant::now)
+                })
+                .map(|(name, _)| name.clone());
+            if let Some(name) = oldest {
+                failures.remove(&name);
+            }
         }
         let gate = Arc::new(Mutex::new(LoginGate::default()));
         failures.insert(user.to_string(), gate.clone());
@@ -374,7 +493,7 @@ impl Auth {
         };
         let hash = stored.as_deref().unwrap_or(&self.dummy_hash);
         let ok = {
-            let _permit = self.hash_gate.acquire();
+            let _permit = self.hash_gate.try_acquire()?;
             verify_password(password, hash)?
         };
         if !ok || stored.is_none() {
@@ -509,6 +628,28 @@ fn verify_password(password: &str, phc: &str) -> anyhow::Result<bool> {
         .is_ok())
 }
 
+/// 写出首装引导令牌：Unix 下强制 0600，避免同机其它用户读取后抢注管理员。
+fn write_protected_token(path: &Path, token: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(token.as_bytes())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, token.as_bytes())?;
+        Ok(())
+    }
+}
+
 fn token_sha256(token: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(token.as_bytes());
@@ -559,7 +700,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-        (Auth::open(&path).unwrap(), path)
+        (Auth::open_for_test(&path).unwrap(), path)
     }
 
     fn cookie_headers(token: &str) -> HeaderMap {
@@ -603,7 +744,7 @@ mod tests {
         let (auth, path) = temp_auth("reopen");
         let session = auth.setup("admin", "StrongPass123!").unwrap();
         drop(auth);
-        let reopened = Auth::open(&path).unwrap();
+        let reopened = Auth::open_for_test(&path).unwrap();
         assert!(
             reopened
                 .status(&cookie_headers(&session.token))
@@ -682,6 +823,44 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn public_setup_requires_bootstrap_token() {
+        let path = std::env::temp_dir().join(format!("lan-watch-token-{}.db", std::process::id()));
+        let token_path = path.with_extension("setup.token");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let _ = std::fs::remove_file(&token_path);
+        let auth = Auth::open(&path, true).unwrap();
+        assert!(auth.setup_token_required());
+        let token = std::fs::read_to_string(&token_path).unwrap();
+        assert_eq!(token.len(), 64);
+        // 无令牌或错误令牌均不得抢注管理员
+        assert!(matches!(
+            auth.setup_with_token("admin", "StrongPass123!", None),
+            Err(AuthError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            auth.setup_with_token("admin", "StrongPass123!", Some(&"0".repeat(64))),
+            Err(AuthError::Unauthorized(_))
+        ));
+        assert!(auth.needs_setup().unwrap());
+        let session = auth
+            .setup_with_token("admin", "StrongPass123!", Some(&token))
+            .unwrap();
+        assert!(!auth.setup_token_required());
+        assert!(!token_path.exists());
+        assert!(
+            auth.status(&cookie_headers(&session.token))
+                .unwrap()
+                .authenticated
+        );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let _ = std::fs::remove_file(&token_path);
     }
 
     #[test]

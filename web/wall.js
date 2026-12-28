@@ -557,6 +557,7 @@
     const seq = ++snapSeq;
     try {
       const res = await fetch('/api/snapshot', { cache: 'no-store' });
+      if (res.status === 401) { showAuth(); return; }
       if (!res.ok) return;
       const data = await res.json();
       if (seq !== snapSeq) return;
@@ -572,15 +573,17 @@
     } catch (err) { console.error('获取域与槽位信息失败:', err); }
   }
   async function fetchUsage(ip) {
-    if (usageCache.has(ip)) return usageCache.get(ip);
+    const cached = usageCache.get(ip);
+    if (cached && Date.now() - cached.at < 60_000) return cached.usage;
     if (usagePending.has(ip)) return usagePending.get(ip);
     const pending = (async () => {
       try {
         const res = await fetch(`/api/devices/${encodeURIComponent(ip)}/usage?limit=60`, { cache: 'no-store' });
+        if (res.status === 401) { showAuth(); return []; }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const usage = data.usage || [];
-        usageCache.set(ip, usage);
+        usageCache.set(ip, { at: Date.now(), usage });
         return usage;
       } catch (_) {
         // 失败不写入缓存，避免偶发网络错误让明细永久为空。
@@ -594,8 +597,13 @@
   }
   function showAuth() {
     stopPlay();
+    stopLiveScroll();
     clearInterval(refreshTimer);
+    usageCache.clear();
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    $('wall-groups').classList.remove('grid-fs-fallback');
     $('auth-wall').hidden = false;
+    $('auth-wall').scrollIntoView?.({ block: 'center' });
   }
 
   function showTooltip(event, entry) {

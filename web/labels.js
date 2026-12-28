@@ -9,6 +9,7 @@
   let mounted = false;
   let dirty = false;
   let savedOverflow = '';
+  let lastFocused = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -90,7 +91,10 @@
     $('labels-close').addEventListener('click', close);
     overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !overlay.hidden) close();
+      if (event.key === 'Escape' && !overlay.hidden && !event.defaultPrevented) {
+        event.preventDefault();
+        close();
+      }
     });
     $('labels-list').addEventListener('click', async (event) => {
       const del = event.target.closest('button[data-del-ip]');
@@ -110,6 +114,7 @@
       const edit = event.target.closest('button[data-edit-ip]');
       if (edit) {
         const item = items.find((row) => row.ip === edit.dataset.editIp);
+        if (item && !confirmDiscard()) return;
         if (item) fillForm(item);
       }
     });
@@ -165,19 +170,27 @@
     } catch (err) { console.error('读取 IP 备注失败:', err); }
   }
 
-  function close() {
+  function confirmDiscard() {
+    return !dirty || window.confirm('IP 备注存在未保存的修改，确定放弃并切换吗？');
+  }
+
+  function close(force = false) {
     const overlay = $('labels-overlay');
     if (!overlay || overlay.hidden) return;
-    if (dirty && !window.confirm('IP 备注存在未保存的修改，确定放弃并关闭吗？')) return;
+    if (!force && !confirmDiscard()) return;
     overlay.hidden = true;
     markDirty(false);
     $('labels-msg').textContent = '';
     document.body.style.overflow = savedOverflow;
+    if (lastFocused?.isConnected) lastFocused.focus();
+    lastFocused = null;
   }
 
   async function open(ip) {
     mount();
     const overlay = $('labels-overlay');
+    if (!overlay.hidden && !confirmDiscard()) return;
+    lastFocused = document.activeElement;
     savedOverflow = document.body.style.overflow;
     overlay.hidden = false;
     document.body.style.overflow = 'hidden';

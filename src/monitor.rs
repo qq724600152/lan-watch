@@ -519,7 +519,9 @@ impl Monitor {
                 let remaining = interval.saturating_sub(wait_started.elapsed());
                 tokio::select! {
                     _ = tokio::time::sleep(remaining.min(watchdog_interval)) => {
-                        if cfg.fast_offline_confirm && !online_ips.is_empty() {
+                        // 看门狗与 fast_offline_confirm 解耦：即使关闭即时复核，
+                        // offline_check_secs 巡检仍独立生效，避免静默禁用离线判定。
+                        if !online_ips.is_empty() {
                             self.watchdog_check(
                                 &prober,
                                 &settings,
@@ -699,14 +701,13 @@ impl Monitor {
             .collect();
         // 首轮或复核中探测成功的设备都要清零 miss_streak，避免累计失败误判离线；
         // 30 秒内持续健康且无失败计数的设备跳过写库，降低看门狗写放大。
-        let (confirmed, recovered) = self
-            .confirm_failures(prober, settings, failed.clone())
-            .await;
+        let failed_set: HashSet<IpAddr> = failed.iter().copied().collect();
+        let (confirmed, recovered) = self.confirm_failures(prober, settings, failed).await;
         let mut ips: Vec<String> = recovered.into_iter().map(|r| r.ip.to_string()).collect();
         ips.extend(
             candidates
                 .iter()
-                .filter(|ip| !failed.contains(ip))
+                .filter(|ip| !failed_set.contains(ip))
                 .map(|ip| ip.to_string()),
         );
         if !ips.is_empty()
@@ -856,19 +857,29 @@ impl Monitor {
             return;
         }
         let store = self.store.clone();
+        let gate = self.enrich_gate.clone();
+        let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
-            futures::stream::iter(ips)
-                .map(|ip| {
-                    let store = store.clone();
-                    async move {
-                        if let Some(name) = reverse_hostname(ip).await {
-                            let _ = store.set_hostname(&ip.to_string(), &name);
-                        }
-                    }
-                })
-                .buffer_unordered(8)
-                .collect::<Vec<_>>()
-                .await;
+            let Ok(_permit) = gate.try_acquire_owned() else {
+                return;
+            };
+            tokio::select! {
+                _ = async {
+                    futures::stream::iter(ips)
+                        .map(|ip| {
+                            let store = store.clone();
+                            async move {
+                                if let Some(name) = reverse_hostname(ip).await {
+                                    let _ = store.set_hostname(&ip.to_string(), &name);
+                                }
+                            }
+                        })
+                        .buffer_unordered(8)
+                        .collect::<Vec<_>>()
+                        .await;
+                } => {}
+                _ = shutdown.notified() => {}
+            }
         });
     }
 

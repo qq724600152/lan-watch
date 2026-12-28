@@ -1515,10 +1515,14 @@
         }
         return;
       }
-      if (event.key !== 'Escape' || authRequired) return;
+      if (event.key !== 'Escape' || authRequired || event.defaultPrevented) return;
       // 只关闭最上层可见弹窗，不误伤正在编辑的配置抽屉或登录覆盖层。
-      const topmost = ['detail-overlay', 'config-overlay'].find((id) => !$(id).hidden);
-      if (topmost) closeOverlay(topmost);
+      const topmost = ['labels-overlay', 'detail-overlay', 'config-overlay'].find((id) => {
+        const el = $(id);
+        return el && !el.hidden;
+      });
+      if (topmost === 'labels-overlay' && window.LabelsUI) window.LabelsUI.close();
+      else if (topmost) closeOverlay(topmost);
     });
   }
 
@@ -1534,6 +1538,7 @@
     if (id === 'detail-overlay') {
       if (selectedIp) detailHistory.delete(selectedIp);
       selectedIp = null;
+      setFetchError('detail', null);
     }
     if (!syncOverlayState() && lastFocused?.isConnected) lastFocused.focus();
   }
@@ -1549,21 +1554,30 @@
       socket = null;
       old.close();
     }
-    // 会话失效时关闭所有业务弹窗与 tooltip，避免旧表单/设备信息悬浮在登录层之上。
-    closeOverlay('config-overlay');
-    closeOverlay('detail-overlay');
+    // 会话失效时强制关闭所有业务弹窗（跳过未保存确认），避免弹窗遮挡登录层。
+    setConfigDirty(false);
+    if (window.LabelsUI) window.LabelsUI.close(true);
+    for (const id of ['config-overlay', 'detail-overlay']) {
+      const el = $(id);
+      if (el) el.hidden = true;
+    }
     $('grid-tooltip').hidden = true;
     $('config-msg').textContent = '';
     $('config-msg').classList.remove('error');
     detailHistory.clear();
     fetchErrors.clear();
     setFetchError('snapshot', null);
+    const fetchBox = $('fetch-error');
+    if (fetchBox) { fetchBox.hidden = true; fetchBox.textContent = ''; }
     $('auth-overlay').hidden = false;
     syncOverlayState();
     $('auth-user').hidden = true;
     $('btn-logout').hidden = true;
+    const needToken = !!status.setup_token_required;
     $('setup-panel').hidden = !status.needs_setup;
     $('login-panel').hidden = !!status.needs_setup;
+    $('setup-token-row').hidden = !needToken;
+    $('setup-token').required = needToken;
     $('setup-error').textContent = '';
     $('login-error').textContent = '';
     $('setup-error').classList.remove('error');
@@ -1622,7 +1636,11 @@
         err.textContent = '两次输入的密码不一致';
         return;
       }
-      const result = await postAuth('/api/setup', { username, password });
+      const result = await postAuth('/api/setup', {
+        username,
+        password,
+        setup_token: $('setup-token').value.trim() || undefined,
+      });
       if (!result.ok) {
         err.textContent = result.data.error || '创建失败，请检查账号和密码要求';
         return;

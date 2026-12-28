@@ -192,36 +192,102 @@ impl Config {
 
     /// 只改写指定字段所在的行，保留用户手写注释与示例。
     /// 写入值取自校验后的 Config，保证文件里存的与运行时实际生效的一致。
+    #[cfg(test)]
     pub fn save_patch(path: &Path, cfg: &Config, patch: &ConfigPatch) -> anyhow::Result<()> {
+        Self::save_patch_filtered(path, cfg, patch, &[])
+    }
+
+    /// 与 `save_patch` 相同，但跳过命令行覆盖的字段，避免临时 CLI 参数被 Web 保存永久化。
+    pub fn save_patch_filtered(
+        path: &Path,
+        cfg: &Config,
+        patch: &ConfigPatch,
+        skip_keys: &[&str],
+    ) -> anyhow::Result<()> {
         let text = fs::read_to_string(path)?;
         let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-        for key in patch.keys() {
-            let Some(value) = cfg.toml_value(key) else {
-                continue;
+        let patch_keys = patch.keys();
+        for key in Self::ALL_KEYS {
+            // TOML 重复键会导致解析失败：规范化所有已知字段，只保留首个定义；
+            // 仅本次请求包含、且未被 CLI 覆盖的字段写回新值。
+            let value = if patch_keys.contains(key) && !skip_keys.contains(key) {
+                cfg.toml_value(key)
+            } else {
+                None
             };
             let trimmed_key = format!("{key} =");
             let compact_key = format!("{key}=");
-            if let Some(line) = lines.iter_mut().find(|line| {
+            let matches_key = |line: &str| {
                 let trimmed = line.trim_start();
                 trimmed.starts_with(&trimmed_key) || trimmed.starts_with(&compact_key)
-            }) {
-                let comment = line
-                    .find('#')
-                    .map(|index| line[index..].to_string())
-                    .unwrap_or_default();
-                *line = if comment.is_empty() {
-                    format!("{key} = {value}")
+            };
+            let mut seen = false;
+            let mut kept: Vec<String> = Vec::with_capacity(lines.len());
+            for line in lines {
+                if matches_key(&line) {
+                    if seen {
+                        continue;
+                    }
+                    seen = true;
+                    if let Some(value) = &value {
+                        let comment = line
+                            .find('#')
+                            .map(|index| line[index..].to_string())
+                            .unwrap_or_default();
+                        kept.push(if comment.is_empty() {
+                            format!("{key} = {value}")
+                        } else {
+                            format!("{key} = {value}  {comment}")
+                        });
+                    } else {
+                        kept.push(line);
+                    }
                 } else {
-                    format!("{key} = {value}  {comment}")
-                };
-            } else {
-                lines.push(format!("{key} = {value}"));
+                    kept.push(line);
+                }
             }
+            if !seen && let Some(value) = value {
+                kept.push(format!("{key} = {value}"));
+            }
+            lines = kept;
         }
         let mut output = lines.join("\n");
         output.push('\n');
         atomic_write(path, &output)
     }
+
+    /// Web 可写字段全集；用于规范化重复键，避免非法 TOML 无法保存。
+    const ALL_KEYS: &'static [&'static str] = &[
+        "subnets",
+        "exclude_ips",
+        "scan_interval_secs",
+        "tcp_timeout_ms",
+        "icmp_timeout_ms",
+        "concurrency",
+        "offline_threshold",
+        "history_retention_days",
+        "trend_hours",
+        "ports",
+        "enable_icmp",
+        "enable_tcp",
+        "enable_arp",
+        "enable_arp_probe",
+        "arp_probe_mark_online",
+        "access_window_minutes",
+        "lan_online_rate_min",
+        "wifi_min_online_events",
+        "short_session_secs",
+        "wifi_min_short_sessions",
+        "arp_probe_timeout_ms",
+        "fast_offline_confirm",
+        "offline_check_secs",
+        "enable_service_probe",
+        "listen",
+        "port",
+        "data_dir",
+        "arp_refresh_every",
+        "log_level",
+    ];
 
     /// 按字段名返回校验后的 TOML 值。
     fn toml_value(&self, key: &str) -> Option<String> {
@@ -364,6 +430,36 @@ pub struct ConfigPatch {
 }
 
 impl ConfigPatch {
+    /// 未鉴权写接口的内存/磁盘放大边界：限制数组元素数量和单个元素长度。
+    pub fn validate_bounds(&self) -> anyhow::Result<()> {
+        const MAX_SUBNETS: usize = 128;
+        const MAX_EXCLUDE_IPS: usize = 4096;
+        const MAX_PORT_ENTRIES: usize = 32;
+        const MAX_ENTRY_LEN: usize = 64;
+        if let Some(items) = &self.subnets {
+            if items.len() > MAX_SUBNETS {
+                anyhow::bail!("subnets 最多允许 {MAX_SUBNETS} 个网段");
+            }
+            if items.iter().any(|s| s.len() > MAX_ENTRY_LEN) {
+                anyhow::bail!("subnets 单项长度不得超过 {MAX_ENTRY_LEN}");
+            }
+        }
+        if let Some(items) = &self.exclude_ips {
+            if items.len() > MAX_EXCLUDE_IPS {
+                anyhow::bail!("exclude_ips 最多允许 {MAX_EXCLUDE_IPS} 个 IP");
+            }
+            if items.iter().any(|s| s.len() > MAX_ENTRY_LEN) {
+                anyhow::bail!("exclude_ips 单项长度不得超过 {MAX_ENTRY_LEN}");
+            }
+        }
+        if let Some(items) = &self.ports
+            && items.len() > MAX_PORT_ENTRIES
+        {
+            anyhow::bail!("ports 最多允许 {MAX_PORT_ENTRIES} 个端口");
+        }
+        Ok(())
+    }
+
     pub fn apply(self, cfg: &mut Config) {
         macro_rules! maybe {
             ($field:ident) => {
@@ -436,20 +532,37 @@ impl ConfigPatch {
     }
 }
 
-/// 先写临时文件再原子替换；Windows 上替换失败时回退直写，避免配置半截落盘。
+/// 先写临时文件再原子替换。绝不回退原地直写：原地直写一旦中途失败会截断
+/// config.toml，导致扫描网段归零或启动解析失败。替换失败时保留原文件并报错。
 fn atomic_write(path: &Path, content: &str) -> anyhow::Result<()> {
+    // 写盘前先完整解析，确保任何情况下都不会把损坏内容提交为配置。
+    let _: Config = toml::from_str(content)
+        .map_err(|err| anyhow::anyhow!("配置内容校验失败，已拒绝写入: {err}"))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = path.with_file_name(format!("{name}.{}.{unique}.tmp", std::process::id()));
     fs::write(&temp, content)?;
-    match fs::rename(&temp, path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            tracing::warn!("配置原子替换失败，回退直写: {err}");
-            fs::write(path, content)?;
-            let _ = fs::remove_file(&temp);
-            Ok(())
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::rename(&temp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                }
+            }
         }
     }
+    let err = last_err.unwrap_or_else(|| std::io::Error::other("未知替换错误"));
+    let _ = fs::remove_file(&temp);
+    Err(anyhow::anyhow!(
+        "配置原子替换失败，原配置保持不变（{}）: {err}",
+        path.display()
+    ))
 }
 
 fn format_string_array(values: &[String]) -> String {
@@ -632,6 +745,71 @@ mod tests {
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.arp_probe_timeout_ms, 80);
         assert_eq!(parsed.enable_arp_probe, cfg.enable_arp_probe);
+    }
+
+    #[test]
+    fn save_patch_normalizes_duplicate_keys() {
+        let path =
+            std::env::temp_dir().join(format!("lan-watch-dup-test-{}.toml", std::process::id()));
+        fs::write(
+            &path,
+            "subnets = [\"10.0.0.0/24\"]  # 主网段\nscan_interval_secs = 10\nsubnets = [\"192.168.1.0/24\"]\n",
+        )
+        .unwrap();
+        let patch = ConfigPatch {
+            scan_interval_secs: Some(30),
+            ..Default::default()
+        };
+        let cfg = Config {
+            subnets: vec!["10.0.0.0/24".into()],
+            scan_interval_secs: 30,
+            ..Default::default()
+        };
+        Config::save_patch(&path, &cfg, &patch).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.subnets, vec!["10.0.0.0/24"]);
+        assert_eq!(parsed.scan_interval_secs, 30);
+        assert!(text.contains("# 主网段"));
+    }
+
+    #[test]
+    fn save_patch_filtered_skips_cli_overridden_fields() {
+        let path =
+            std::env::temp_dir().join(format!("lan-watch-skip-test-{}.toml", std::process::id()));
+        fs::write(&path, "enable_icmp = true\nsubnets = []\n").unwrap();
+        let patch = ConfigPatch {
+            enable_icmp: Some(false),
+            subnets: Some(vec!["10.1.0.0/24".into()]),
+            ..Default::default()
+        };
+        let mut cfg = Config {
+            enable_icmp: false,
+            subnets: vec!["10.1.0.0/24".into()],
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        Config::save_patch_filtered(&path, &cfg, &patch, &["enable_icmp"]).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert!(parsed.enable_icmp, "--no-icmp 临时覆盖不得写回配置文件");
+        assert_eq!(parsed.subnets, vec!["10.1.0.0/24"]);
+    }
+
+    #[test]
+    fn patch_bounds_reject_oversized_arrays() {
+        let patch = ConfigPatch {
+            subnets: Some(vec!["10.0.0.0/24".into(); 129]),
+            ..Default::default()
+        };
+        assert!(patch.validate_bounds().is_err());
+        let patch = ConfigPatch {
+            ports: Some(vec![80; 33]),
+            ..Default::default()
+        };
+        assert!(patch.validate_bounds().is_err());
     }
 
     #[test]

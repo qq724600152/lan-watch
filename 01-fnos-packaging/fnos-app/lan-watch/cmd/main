@@ -5,6 +5,7 @@
 #   TRIM_PKGETC  -> config.toml（持久配置，升级保留，Web 端原地写回）
 #   TRIM_PKGVAR  -> data/lan-watch.db、lan-watch.log、lan-watch.pid（持久数据）
 #   TRIM_PKGTMP  -> 临时目录
+# 日志超过 10MB 自动轮转，避免长期运行无限增长。
 set -u
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
@@ -19,13 +20,32 @@ DATA_DIR="$PKG_VAR/data"
 LOG_FILE="$PKG_VAR/lan-watch.log"
 PID_FILE="$PKG_VAR/lan-watch.pid"
 PORT="${TRIM_SERVICE_PORT:-8787}"
+case "${PORT}" in
+    ''|*[!0-9]*) echo "无效的 TRIM_SERVICE_PORT=${PORT}" >&2; exit 1 ;;
+esac
+if [ "${PORT}" -lt 1 ] || [ "${PORT}" -gt 65535 ]; then
+    echo "TRIM_SERVICE_PORT 超出端口范围: ${PORT}" >&2
+    exit 1
+fi
 
 # 转义 sed 替换串中的元字符，避免 TRIM_PKGVAR 路径含 & \ | " 时破坏配置。
 sed_escape() {
     printf '%s' "$1" | sed -e 's/[\\&|"]/\\&/g'
 }
 
+rotate_log_if_needed() {
+    [ -f "${LOG_FILE}" ] || return 0
+    local bytes
+    bytes=$(wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)
+    if [ "${bytes}" -gt 10485760 ]; then
+        rm -f "${LOG_FILE}.2" 2>/dev/null || true
+        [ -f "${LOG_FILE}.1" ] && mv -f "${LOG_FILE}.1" "${LOG_FILE}.2" 2>/dev/null || true
+        mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || true
+    fi
+}
+
 log_msg() {
+    rotate_log_if_needed
     echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null || true
 }
 
@@ -38,6 +58,9 @@ fail_msg() {
 
 ensure_layout() {
     mkdir -p "${PKG_ETC}" "${DATA_DIR}" "${PKG_TMP}" || { fail_msg "无法创建配置/数据目录"; return 1; }
+    # 认证库与设备历史含敏感信息：收紧数据目录与配置权限。
+    chmod 700 "${DATA_DIR}" 2>/dev/null || true
+    [ -f "${CFG}" ] && chmod 600 "${CFG}" 2>/dev/null || true
     if [ ! -f "${CFG}" ]; then
         if [ -f "${TPL}" ]; then
             cp "${TPL}" "${CFG}" || { fail_msg "无法复制默认配置模板"; return 1; }
@@ -85,9 +108,27 @@ arp_refresh_every = 3
 trend_hours = 24
 EOF
         fi
+        chmod 600 "${CFG}" 2>/dev/null || true
         log_msg "已初始化配置 ${CFG}（数据库目录 ${DATA_DIR}）"
     fi
     return 0
+}
+
+# 精确核对 argv[0] 与 --data-dir，避免 PID 复用、子串误判或误杀同机其它实例。
+is_our_process() {
+    local pid="$1"
+    [ -r "/proc/${pid}/cmdline" ] || return 1
+    local -a argv=()
+    mapfile -d '' -t argv < "/proc/${pid}/cmdline" 2>/dev/null || return 1
+    [ "${#argv[@]}" -gt 0 ] || return 1
+    [ "${argv[0]##*/}" = "lan-watch-x86_64" ] || return 1
+    local i
+    for ((i = 1; i < ${#argv[@]}; i++)); do
+        if [ "${argv[i]}" = "--data-dir" ] && [ "${argv[i + 1]:-}" = "${DATA_DIR}" ]; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 is_running_pid() {
@@ -96,8 +137,7 @@ is_running_pid() {
         ''|*[!0-9]*) return 1 ;;
     esac
     kill -0 "${pid}" 2>/dev/null || return 1
-    # 防止陈旧 PID 与 PID 复用误判：核对 /proc 命令行
-    tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null | grep -q "lan-watch-x86_64" || return 1
+    is_our_process "${pid}" || return 1
     return 0
 }
 
@@ -183,7 +223,7 @@ find_running_pids() {
         [ -r "${cmdline}" ] || continue
         pid="${cmdline#/proc/}"
         pid="${pid%/cmdline}"
-        if tr '\0' ' ' < "${cmdline}" 2>/dev/null | grep -q "lan-watch-x86_64"; then
+        if is_our_process "${pid}"; then
             printf '%s\n' "${pid}"
         fi
     done

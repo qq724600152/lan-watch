@@ -7,12 +7,28 @@ ACTION="${wizard_data_action:-keep}"
 
 is_unsafe_root() {
     case "$1" in
-        ""|"/"|"/vol"|"/volume"|/vol[0-9]*|/volume[0-9]*|/vol[0-9]*/|/volume[0-9]*/)
+        ""|"/"|"/vol"|"/volume"|"/etc"|"/usr"|"/bin"|"/sbin"|"/root"|"/boot"|"/proc"|"/sys"|"/dev"|\
+        /vol[0-9]*|/volume[0-9]*|/vol[0-9]*/|/volume[0-9]*/)
             return 0
             ;;
     esac
     return 1
 }
+
+normalize_path() {
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "$1" 2>/dev/null || return 1
+    else
+        # 无 realpath 时拒绝清理，避免相对路径 /../ 逃逸造成误删。
+        case "$1" in
+            /*) printf '%s' "$1" ;;
+            *) return 1 ;;
+        esac
+    fi
+}
+
+PKG_VAR="$(normalize_path "$PKG_VAR")" || { echo "[lan-watch] 无法规范化 TRIM_PKGVAR，拒绝数据清理" >&2; exit 1; }
+PKG_ETC="$(normalize_path "$PKG_ETC")" || { echo "[lan-watch] 无法规范化 TRIM_PKGETC，拒绝数据清理" >&2; exit 1; }
 
 if is_unsafe_root "$PKG_VAR"; then
     echo "[lan-watch] TRIM_PKGVAR 无效($PKG_VAR)，拒绝执行数据清理" >&2
@@ -22,6 +38,14 @@ if is_unsafe_root "$PKG_ETC"; then
     echo "[lan-watch] TRIM_PKGETC 无效($PKG_ETC)，拒绝执行数据清理" >&2
     exit 1
 fi
+# 配置目录必须位于持久数据目录内，杜绝 TRIM_PKGETC=/etc 等越界配置。
+case "$PKG_ETC" in
+    "$PKG_VAR"/*) ;;
+    *)
+        echo "[lan-watch] TRIM_PKGETC($PKG_ETC) 不在 TRIM_PKGVAR($PKG_VAR) 内，拒绝数据清理" >&2
+        exit 1
+        ;;
+esac
 
 # 先停止服务，确保 SQLite WAL 正常收尾；删除数据前必须确认已停止。
 CMD_DIR="$(cd "$(dirname "$0")" && pwd)"

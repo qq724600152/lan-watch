@@ -281,6 +281,9 @@
           <label>确认密码
             <input type="password" id="setup-pass2" name="password2" minlength="8" maxlength="256" required autocomplete="new-password" placeholder="再次输入密码">
           </label>
+          <label id="setup-token-row" hidden>首次安装引导令牌（防同网段抢注）
+            <input type="text" id="setup-token" name="setup_token" autocomplete="off" placeholder="见启动日志或数据目录 lan-watch-auth.setup.token">
+          </label>
           <p class="form-msg" id="setup-error" role="alert"></p>
           <button type="submit" class="btn btn-primary auth-submit">创建账号并进入</button>
         </form>

@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// 单次时间窗口读取的事件上限，防止极端抖动下内存失控。
 pub const MAX_WINDOW_EVENTS: usize = 500_000;
@@ -276,6 +276,10 @@ const MAX_CLOCK_STEP_MS: i64 = 300_000;
 /// 事件与使用区间硬行数上限：极端抖动场景下约束磁盘占用的理论上界。
 const MAX_EVENT_ROWS: i64 = 2_000_000;
 const MAX_USAGE_ROWS: i64 = 400_000;
+/// 设备表硬上限：即使网段频繁变更或长期无人清理，也约束其磁盘理论上界。
+const MAX_DEVICE_ROWS: i64 = 65_536;
+/// 两次 VACUUM 的最小间隔，避免频繁长持锁阻塞监控与 API。
+const VACUUM_COOLDOWN_MS: i64 = 600_000;
 
 #[derive(Clone)]
 pub struct Store {
@@ -283,10 +287,12 @@ pub struct Store {
     db_path: std::path::PathBuf,
     /// 单调写入时钟：防止 NTP 校时回拨使事件按 (ts, id) 排序与状态机实际顺序不一致。
     last_ts: Arc<AtomicI64>,
-    /// 上次观测到的墙上时钟，用于约束大幅前跳。
-    last_wall_ms: Arc<AtomicI64>,
+    /// 受限墙上时钟与对应单调时刻，用于按真实流逝速率约束校时前跳。
+    wall_clock: Arc<Mutex<(i64, Instant)>>,
     /// VACUUM 或 WAL 截断因忙被跳过时置位，后续清理轮次重试。
     vacuum_pending: Arc<AtomicBool>,
+    /// 上次 VACUUM 尝试时刻（单调时钟），用于限频。
+    last_vacuum_ms: Arc<AtomicI64>,
 }
 
 type DeviceRow = (
@@ -403,8 +409,9 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
             db_path: path.to_path_buf(),
             last_ts: Arc::new(AtomicI64::new(max_ts)),
-            last_wall_ms: Arc::new(AtomicI64::new(now_ms())),
+            wall_clock: Arc::new(Mutex::new((now_ms(), Instant::now()))),
             vacuum_pending: Arc::new(AtomicBool::new(false)),
+            last_vacuum_ms: Arc::new(AtomicI64::new(0)),
         };
         // 重启结算使用库内最后活动时刻而非当前墙上时钟：停机期不计入任何在线账，
         // 也避免系统时钟回拨 / 空库把单调时钟推到未来。
@@ -417,12 +424,28 @@ impl Store {
     /// 事件/会话时间戳单调递增；回拨时沿用上次已落库时间，前跳超过 5 分钟则限幅，
     /// 保证状态机顺序，也避免 NTP 大幅前跳触发提前清理历史。
     fn monotonic_ts(&self, ts: i64) -> i64 {
-        let prev_wall = self.last_wall_ms.fetch_max(now_ms(), Ordering::SeqCst);
-        let ceiling = prev_wall.saturating_add(MAX_CLOCK_STEP_MS);
-        let bounded = ts.min(ceiling);
+        let bounded = ts.min(self.bounded_wall());
         self.last_ts
             .fetch_max(bounded, Ordering::SeqCst)
             .max(bounded)
+    }
+
+    /// 受限墙上时钟：相对上次观测按真实流逝速率前进，额外容忍一次 MAX_CLOCK_STEP_MS
+    /// 校时步长；NTP 大幅前跳不会被逐次调用累积放大，回拨则不回退时钟。
+    fn bounded_wall(&self) -> i64 {
+        let Ok(mut clock) = self.wall_clock.lock() else {
+            return now_ms();
+        };
+        let wall = now_ms();
+        let instant = Instant::now();
+        let (prev_wall, prev_inst) = *clock;
+        let elapsed = instant.saturating_duration_since(prev_inst).as_millis() as i64;
+        let ceiling = prev_wall.saturating_add(elapsed.saturating_add(MAX_CLOCK_STEP_MS));
+        let next = wall.min(ceiling);
+        if next > prev_wall {
+            *clock = (next, instant);
+        }
+        next
     }
 
     /// 与写入事件保持同一单调时钟的「当前时间」，供所有按时间戳查询的读接口使用，
@@ -1113,9 +1136,23 @@ impl Store {
         if ips.is_empty() {
             return Ok((Vec::new(), false));
         }
-        // 超长 IN 列表会触及 SQLite 变量上限，回退到全局读取并由调用方过滤。
+        // 超长 IN 列表会触及 SQLite 变量上限：分批按目标 IP 查询并合并，
+        // 而不是退化为全局读取（全局截断会让目标域丢失最近事件、基线失真）。
         if ips.len() > 900 {
-            return self.raw_events_window_scoped(from, to, None, limit);
+            let all: Vec<String> = ips.iter().cloned().collect();
+            let mut merged: Vec<RawEvent> = Vec::with_capacity(limit);
+            let mut truncated = false;
+            for chunk in all.chunks(900) {
+                let set: HashSet<String> = chunk.iter().cloned().collect();
+                let (rows, part_truncated) =
+                    self.raw_events_window_scoped(from, to, Some(&set), limit)?;
+                truncated |= part_truncated;
+                merged.extend(rows);
+            }
+            merged.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| a.ip.cmp(&b.ip)));
+            truncated |= merged.len() > limit;
+            merged.truncate(limit);
+            return Ok((merged, truncated));
         }
         self.raw_events_window_scoped(from, to, Some(ips), limit)
     }
@@ -1454,16 +1491,47 @@ impl Store {
                 events += trimmed;
                 tracing::warn!("事件表达到硬上限 {MAX_EVENT_ROWS}，淘汰最旧 {trimmed} 条");
             }
+            // 仅淘汰已关闭的使用区间；开放段属于当前在线设备，删除会造成在线账与统计口径分裂。
             let usage_rows: i64 =
                 tx.query_row("SELECT COUNT(*) FROM ip_usage", [], |r| r.get(0))?;
             if usage_rows > MAX_USAGE_ROWS {
                 let trimmed = tx.execute(
                     "DELETE FROM ip_usage WHERE id IN \
-                     (SELECT id FROM ip_usage ORDER BY start_ts ASC, id ASC LIMIT ?1)",
+                     (SELECT id FROM ip_usage WHERE end_ts IS NOT NULL \
+                      ORDER BY start_ts ASC, id ASC LIMIT ?1)",
                     params![usage_rows - MAX_USAGE_ROWS],
                 )?;
                 usage += trimmed;
-                tracing::warn!("使用区间表达到硬上限 {MAX_USAGE_ROWS}，淘汰最旧 {trimmed} 条");
+                tracing::warn!(
+                    "使用区间表达到硬上限 {MAX_USAGE_ROWS}，淘汰最旧已关闭 {trimmed} 条"
+                );
+            }
+            // 设备硬上限：仅淘汰离线且最久未活动的设备，连带清理其使用区间。
+            let mut capped_devices = 0usize;
+            let device_rows: i64 =
+                tx.query_row("SELECT COUNT(*) FROM devices", [], |r| r.get(0))?;
+            if device_rows > MAX_DEVICE_ROWS {
+                let mut stmt = tx.prepare(
+                    "SELECT ip FROM devices WHERE is_online = 0 \
+                     ORDER BY last_seen ASC, id ASC LIMIT ?1",
+                )?;
+                let excess_ips: Vec<String> = stmt
+                    .query_map(params![device_rows - MAX_DEVICE_ROWS], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                drop(stmt);
+                capped_devices = excess_ips.len();
+                let mut del_usage = tx.prepare("DELETE FROM ip_usage WHERE ip = ?1")?;
+                let mut del_device = tx.prepare("DELETE FROM devices WHERE ip = ?1")?;
+                for ip in &excess_ips {
+                    usage += del_usage.execute(params![ip])?;
+                    del_device.execute(params![ip])?;
+                }
+                drop(del_usage);
+                drop(del_device);
+                tracing::warn!(
+                    "设备表达到硬上限 {MAX_DEVICE_ROWS}，淘汰最久离线 {} 台",
+                    excess_ips.len()
+                );
             }
             // 设备本身只在长期失联且保留期内没有事件时才清理，避免丢失还在活跃的历史。
             let mut del_devices = tx.prepare(
@@ -1484,7 +1552,7 @@ impl Store {
             drop(del_usage);
             let stats = PruneStats {
                 events,
-                devices: deleted_ips.len(),
+                devices: deleted_ips.len() + capped_devices,
                 usage: usage + orphan_usage,
                 cutoff,
                 at,
@@ -1503,7 +1571,8 @@ impl Store {
         };
         // 释放 Mutex 后再做重型空间回收，且仅在锁空闲时 opportunistic 执行；
         // 忙时置位 pending，后续轮次持续重试，避免保留期调小后磁盘高水位不释放。
-        if vacuum_due {
+        if vacuum_due && at - self.last_vacuum_ms.load(Ordering::SeqCst) >= VACUUM_COOLDOWN_MS {
+            self.last_vacuum_ms.store(at, Ordering::SeqCst);
             match self.conn.try_lock() {
                 Ok(conn) => match conn.execute_batch("VACUUM") {
                     Ok(()) => self.vacuum_pending.store(false, Ordering::SeqCst),
