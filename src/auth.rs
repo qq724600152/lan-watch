@@ -405,55 +405,95 @@ impl Auth {
         self.create_session(username.trim(), now)
     }
 
-    /// 取单账号门闩；失败表有条目上限，先清理过期项，仍超限时拒绝新账号以约束内存。
+    /// 取单账号门闩；失败表有条目上限，超限时淘汰最久未活动门闩。
+    /// 重要锁序纪律：绝不持 `failures` 表锁去获取单个门闩锁，否则会与
+    /// `login`（持门闩做 Argon2 -> maybe_cleanup -> cleanup_failures 取表锁）
+    /// 形成 ABBA 死锁。
     fn gate_for(&self, user: &str) -> Result<Arc<Mutex<LoginGate>>, AuthError> {
-        let mut failures = self
-            .failures
-            .lock()
-            .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
-        if let Some(gate) = failures.get(user) {
-            return Ok(gate.clone());
-        }
-        failures.retain(|_, gate| {
-            gate.lock()
-                .map(|g| {
-                    g.failures == 0
-                        || g.last_failure
-                            .is_some_and(|at| at.elapsed() < LOGIN_LOCKOUT)
-                })
-                .unwrap_or(false)
-        });
-        if failures.len() >= MAX_FAILURE_GATES {
-            // 随机用户名洪泛不得阻断合法管理员登录：淘汰最久未活动的门闩。
-            let oldest = failures
+        let snapshot = {
+            let failures = self
+                .failures
+                .lock()
+                .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
+            if let Some(gate) = failures.get(user) {
+                return Ok(gate.clone());
+            }
+            if failures.len() < MAX_FAILURE_GATES {
+                let gate = Arc::new(Mutex::new(LoginGate::default()));
+                let mut failures = failures;
+                failures.insert(user.to_string(), gate.clone());
+                return Ok(gate);
+            }
+            // 先克隆条目并释放表锁，再逐个检查门闩状态。
+            failures
                 .iter()
-                .min_by_key(|(_, gate)| {
-                    gate.lock()
-                        .ok()
-                        .and_then(|g| g.last_failure)
-                        .unwrap_or_else(Instant::now)
-                })
-                .map(|(name, _)| name.clone());
-            if let Some(name) = oldest {
+                .map(|(name, gate)| (name.clone(), gate.clone()))
+                .collect::<Vec<_>>()
+        };
+        let expired = Self::expired_gate_keys(&snapshot);
+        // 极端洪泛时的兜底淘汰目标也在表锁外计算，杜绝嵌套锁序。
+        let fallback_oldest = snapshot
+            .iter()
+            .map(|(name, gate)| {
+                let at = gate
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.last_failure)
+                    .unwrap_or_else(Instant::now);
+                (name.clone(), at)
+            })
+            .min_by_key(|(_, at)| *at)
+            .map(|(name, _)| name);
+        {
+            let mut failures = self
+                .failures
+                .lock()
+                .map_err(|_| anyhow::anyhow!("登录失败计数锁被占用"))?;
+            for key in &expired {
+                failures.remove(key);
+            }
+            if failures.len() >= MAX_FAILURE_GATES
+                && let Some(name) = fallback_oldest
+            {
                 failures.remove(&name);
             }
+            let gate = Arc::new(Mutex::new(LoginGate::default()));
+            failures.insert(user.to_string(), gate.clone());
+            Ok(gate)
         }
-        let gate = Arc::new(Mutex::new(LoginGate::default()));
-        failures.insert(user.to_string(), gate.clone());
-        Ok(gate)
+    }
+
+    /// 返回可清理的门闩键（无失败计数，或距上次失败已超过锁定时长）。
+    fn expired_gate_keys(snapshot: &[(String, Arc<Mutex<LoginGate>>)]) -> Vec<String> {
+        snapshot
+            .iter()
+            .filter_map(|(name, gate)| {
+                let active = gate.lock().ok().is_some_and(|g| {
+                    g.failures > 0
+                        && g.last_failure
+                            .is_some_and(|at| at.elapsed() < LOGIN_LOCKOUT)
+                });
+                (!active).then(|| name.clone())
+            })
+            .collect()
     }
 
     fn cleanup_failures(&self) {
-        if let Ok(mut failures) = self.failures.lock() {
-            failures.retain(|_, gate| {
-                gate.lock()
-                    .map(|g| {
-                        g.failures == 0
-                            || g.last_failure
-                                .is_some_and(|at| at.elapsed() < LOGIN_LOCKOUT)
-                    })
-                    .unwrap_or(false)
-            });
+        let Ok(snapshot) = self.failures.lock().map(|failures| {
+            failures
+                .iter()
+                .map(|(name, gate)| (name.clone(), gate.clone()))
+                .collect::<Vec<_>>()
+        }) else {
+            return;
+        };
+        let expired = Self::expired_gate_keys(&snapshot);
+        if !expired.is_empty()
+            && let Ok(mut failures) = self.failures.lock()
+        {
+            for key in expired {
+                failures.remove(&key);
+            }
         }
     }
 
@@ -550,6 +590,9 @@ impl Auth {
                 r.get::<_, i64>(0)
             });
         }
+        // 释放认证库连接后再清理内存门闩：避免持 conn 锁 -> 取门闩锁，
+        // 与 login 持门闩锁 -> 取 conn 锁形成 ABBA 死锁。
+        drop(conn);
         self.last_cleanup.store(now, Ordering::Relaxed);
         self.cleanup_failures();
         Ok(total)
@@ -820,6 +863,32 @@ mod tests {
                 .values()
                 .all(|g| g.lock().unwrap().failures == 0)
         );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn concurrent_successful_logins_do_not_deadlock() {
+        let (auth, path) = temp_auth("conc_login");
+        auth.setup("admin", "StrongPass123!").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(12));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..12 {
+            let auth = auth.clone();
+            let barrier = barrier.clone();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let _ = tx.send(auth.login("admin", "StrongPass123!").is_ok());
+            });
+        }
+        for _ in 0..12 {
+            let ok = rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("并发登录不得因门闩锁序倒置而死锁");
+            assert!(ok);
+        }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
