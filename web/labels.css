@@ -18,7 +18,16 @@
   border-radius: 7px; padding: 8px 10px; font: inherit; box-sizing: border-box;
 }
 #labels-overlay input[type="text"]:focus { outline: none; border-color: var(--cyan, #40c9ff); }
+#labels-overlay select {
+  background: #0d1424; border: 1px solid var(--line, #2a3752); color: var(--text, #eef4ff);
+  border-radius: 7px; padding: 8px 10px; font: inherit; box-sizing: border-box;
+}
 #labels-overlay .btn { cursor: pointer; align-self: end; }
+.plan-tag { display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 999px; margin-left: 6px; border: 1px solid; }
+.plan-assigned { color: #5ce6b0; border-color: rgba(47,224,166,.45); background: rgba(47,224,166,.1); }
+.plan-reserved { color: #ffd166; border-color: rgba(255,209,102,.45); background: rgba(255,209,102,.1); }
+.plan-disabled { color: #ff8b99; border-color: rgba(255,107,122,.45); background: rgba(255,107,122,.1); }
+.plan-unplanned { color: #8c9ab4; border-color: rgba(140,154,180,.45); background: rgba(140,154,180,.1); }
 #labels-overlay .label-list { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; max-height: 48vh; overflow: auto; }
 #labels-overlay .label-item {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; font-size: 12px;

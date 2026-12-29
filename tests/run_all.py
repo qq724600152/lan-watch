@@ -21,12 +21,14 @@ import test_probe
 import test_longevity
 import test_ui
 import test_system
+import test_audit
 
 SCENARIOS = {
     "probe": ("网络探测可靠性（254 / 510 / 1022，/24 / /23 / /22）", test_probe.run_scenario),
     "longevity": ("1 年以上长期数据健壮性与自清洁", test_longevity.run_scenario),
     "ui": ("真实浏览器 UI 响应速度与适配", test_ui.run_scenario),
     "system": ("系统整体可靠性、安全防黑与浸泡", test_system.run_scenario),
+    "audit": ("IP 规划状态、差异审计、MAC 冲突与批量处理", test_audit.run_scenario),
 }
 
 

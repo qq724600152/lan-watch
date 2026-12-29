@@ -810,6 +810,24 @@
     });
   }
 
+  let lastAuditBadgeAt = 0;
+  async function refreshAuditBadge(force = false) {
+    const btn = $('btn-audit');
+    if (!btn || authRequired) return;
+    const now = Date.now();
+    if (!force && now - lastAuditBadgeAt < 10_000) return;
+    lastAuditBadgeAt = now;
+    try {
+      const res = await fetch('/api/audit', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const high = data.summary?.high || 0;
+      const total = data.summary?.total || 0;
+      btn.textContent = high > 0 ? `规划审计 ⚠ ${high}` : (total > 0 ? `规划审计 (${total})` : '规划审计');
+      btn.classList.toggle('audit-alert', high > 0);
+    } catch (_) {}
+  }
+
   async function fetchSnapshot() {
     const seq = ++snapshotSeq;
     try {
@@ -820,6 +838,7 @@
       if (seq !== snapshotSeq) return;
       setFetchError('snapshot', null);
       scheduleRender(data);
+      refreshAuditBadge();
     } catch (err) {
       console.error('获取快照失败:', err);
       setFetchError('snapshot', '快照请求失败');
@@ -849,6 +868,7 @@
           // 推进序号使在飞的旧 REST 快照失效，避免覆盖更新的 WS 推送。
           snapshotSeq++;
           scheduleRender(message.data);
+          refreshAuditBadge();
         }
       } catch (err) {
         console.error('解析推送消息失败:', err);
@@ -1478,6 +1498,14 @@
       window.LabelsUI.init(() => {
         fetchSnapshot();
         fetchAccess();
+        refreshAuditBadge();
+      });
+    }
+    if (window.AuditUI) {
+      window.AuditUI.init(() => {
+        fetchSnapshot();
+        fetchAccess();
+        refreshAuditBadge();
       });
     }
     document.querySelectorAll('[data-close]').forEach((button) => {
@@ -1491,7 +1519,7 @@
     document.addEventListener('keydown', (event) => {
       // 弹窗内 Tab 焦点陷阱，防止穿透到背景控件。
       if (event.key === 'Tab') {
-        const overlay = ['labels-overlay', 'detail-overlay', 'config-overlay']
+        const overlay = ['audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay']
           .map((id) => $(id)).find((o) => o && !o.hidden)
           || (!$('auth-overlay').hidden ? $('auth-overlay') : null);
         if (overlay) {
@@ -1517,16 +1545,19 @@
       }
       if (event.key !== 'Escape' || authRequired || event.defaultPrevented) return;
       // 只关闭最上层可见弹窗，不误伤正在编辑的配置抽屉或登录覆盖层。
-      const topmost = ['labels-overlay', 'detail-overlay', 'config-overlay'].find((id) => {
+      const topmost = ['audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay'].find((id) => {
         const el = $(id);
         return el && !el.hidden;
       });
-      if (topmost === 'labels-overlay' && window.LabelsUI) window.LabelsUI.close();
+      if (topmost === 'audit-overlay' && window.AuditUI) window.AuditUI.close();
+      else if (topmost === 'labels-overlay' && window.LabelsUI) window.LabelsUI.close();
       else if (topmost) closeOverlay(topmost);
     });
   }
 
   function closeOverlay(id) {
+    if (id === 'audit-overlay' && window.AuditUI) return window.AuditUI.close();
+    if (id === 'labels-overlay' && window.LabelsUI) return window.LabelsUI.close();
     const overlay = $(id);
     if (!overlay || overlay.hidden) return;
     if (id === 'config-overlay' && configDirty) {
@@ -1557,6 +1588,7 @@
     // 会话失效时强制关闭所有业务弹窗（跳过未保存确认），避免弹窗遮挡登录层。
     setConfigDirty(false);
     if (window.LabelsUI) window.LabelsUI.close(true);
+    if (window.AuditUI) window.AuditUI.close(true);
     for (const id of ['config-overlay', 'detail-overlay']) {
       const el = $(id);
       if (el) el.hidden = true;

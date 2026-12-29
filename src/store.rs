@@ -63,24 +63,63 @@ pub struct DeviceDto {
     pub binding_warning: Option<String>,
 }
 
-/// 用户为网段内 IP 配置的静态 MAC 与备注（名字）。
+/// 用户为网段内 IP 配置的静态 MAC 与备注（名字）及规划状态。
 #[derive(Debug, Clone, Serialize)]
 pub struct IpLabelDto {
     pub ip: String,
     pub mac: Option<String>,
     pub note: String,
+    /// assigned=已分配、reserved=保留、disabled=禁用
+    pub status: String,
     pub updated_at: i64,
 }
 
-/// 备注管理界面展示用：附带当前观测 MAC 与绑定不符告警。
+/// 备注管理界面展示用：附带当前观测 MAC 与规划合规告警。
 #[derive(Debug, Clone, Serialize)]
 pub struct IpLabelStatus {
     pub ip: String,
     pub mac: Option<String>,
     pub note: String,
+    pub status: String,
     pub updated_at: i64,
     pub observed_mac: Option<String>,
     pub warning: Option<String>,
+}
+
+/// 规划 vs 实测差异审计条目。
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditItemDto {
+    pub ip: String,
+    /// mac_mismatch / mac_conflict / disabled_online / reserved_online / unplanned_online / planned_offline
+    pub kind: &'static str,
+    /// high / medium / low
+    pub severity: &'static str,
+    /// unplanned / assigned / reserved / disabled
+    pub plan_status: &'static str,
+    pub label_mac: Option<String>,
+    pub label_note: String,
+    pub observed_mac: Option<String>,
+    pub online: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AuditSummaryDto {
+    pub total: usize,
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+    pub mac_mismatch: usize,
+    pub mac_conflict: usize,
+    pub violation_online: usize,
+    pub unplanned_online: usize,
+    pub planned_offline: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AuditDto {
+    pub items: Vec<AuditItemDto>,
+    pub summary: AuditSummaryDto,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -395,6 +434,17 @@ impl Store {
         }
         if !cols.iter().any(|name| name == "service_info") {
             conn.execute("ALTER TABLE devices ADD COLUMN service_info TEXT", [])?;
+        }
+        let label_cols = {
+            let mut stmt = conn.prepare("PRAGMA table_info(ip_labels)")?;
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !label_cols.iter().any(|name| name == "status") {
+            conn.execute(
+                "ALTER TABLE ip_labels ADD COLUMN status TEXT NOT NULL DEFAULT 'assigned'",
+                [],
+            )?;
         }
         let max_ts: i64 = conn
             .query_row(
@@ -925,8 +975,8 @@ impl Store {
         Ok(devices)
     }
 
-    /// 计算 IP↔MAC 绑定不符的告警：指定 IP 的实际 MAC 与绑定不同，
-    /// 或指定 MAC 出现在其它 IP 上，两种情况都必须在格子与清单中明确提示。
+    /// 计算规划合规与绑定告警：静态 MAC 不符、已绑定 MAC 出现在其它 IP、
+    /// 全局同 MAC 多 IP 冲突、禁用/保留 IP 实际在线，均触发格子闪烁与清单提示。
     fn binding_warnings(
         &self,
         labels: &HashMap<String, IpLabelDto>,
@@ -946,6 +996,16 @@ impl Store {
         }
         let mut warnings = HashMap::new();
         for (ip, label) in labels {
+            if matches!(label.status.as_str(), "disabled" | "reserved")
+                && devices.iter().any(|d| d.ip == *ip && d.online)
+            {
+                let word = if label.status == "disabled" {
+                    "禁用"
+                } else {
+                    "保留"
+                };
+                warnings.insert(ip.clone(), format!("规划违规：{word} IP {ip} 实际在线"));
+            }
             let Some(bound) = label.mac.as_deref() else {
                 continue;
             };
@@ -975,6 +1035,16 @@ impl Store {
                 }
             }
         }
+        // 全局同 MAC 多 IP 冲突：即便尚未配置静态绑定，也必须提示并闪烁。
+        for (mac, ips) in &mut mac_to_ips {
+            if ips.len() > 1 {
+                ips.sort();
+                let msg = format!("MAC 冲突：{mac} 同时出现在 {}", ips.join("、"));
+                for ip in ips {
+                    warnings.entry(ip.clone()).or_insert_with(|| msg.clone());
+                }
+            }
+        }
         Ok(warnings)
     }
 
@@ -992,6 +1062,7 @@ impl Store {
                     ip: label.ip.clone(),
                     mac: label.mac.clone(),
                     note: label.note,
+                    status: label.status,
                     updated_at: label.updated_at,
                     observed_mac: device.and_then(|d| d.observed_mac.clone()),
                     warning: device.and_then(|d| d.binding_warning.clone()),
@@ -1006,13 +1077,14 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         let mut stmt =
-            conn.prepare("SELECT ip, mac, note, updated_at FROM ip_labels ORDER BY ip")?;
+            conn.prepare("SELECT ip, mac, note, status, updated_at FROM ip_labels ORDER BY ip")?;
         let rows = stmt.query_map([], |row| {
             Ok(IpLabelDto {
                 ip: row.get(0)?,
                 mac: row.get(1)?,
                 note: row.get(2)?,
-                updated_at: row.get(3)?,
+                status: row.get(3)?,
+                updated_at: row.get(4)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -1027,16 +1099,44 @@ impl Store {
             .collect())
     }
 
-    pub fn upsert_label(&self, ip: &str, mac: Option<&str>, note: &str) -> anyhow::Result<()> {
+    /// 规范化规划状态；缺省按 assigned（已分配）处理。
+    pub fn normalize_status(raw: &str) -> &'static str {
+        match raw.trim() {
+            "reserved" => "reserved",
+            "disabled" => "disabled",
+            _ => "assigned",
+        }
+    }
+
+    /// status 为 None 时：已存在记录保留原状态，新建记录默认 assigned。
+    pub fn upsert_label(
+        &self,
+        ip: &str,
+        mac: Option<&str>,
+        note: &str,
+        status: Option<&str>,
+    ) -> anyhow::Result<()> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         let mac = mac.map(|value| value.trim().replace('-', ":").to_uppercase());
+        let existing_status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM ip_labels WHERE ip = ?1",
+                params![ip],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let status = status
+            .map(Self::normalize_status)
+            .or(existing_status.as_deref())
+            .unwrap_or("assigned");
         conn.execute(
-            "INSERT INTO ip_labels (ip, mac, note, updated_at) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(ip) DO UPDATE SET mac = excluded.mac, note = excluded.note, updated_at = excluded.updated_at",
-            params![ip, mac, note.trim(), now_ms()],
+            "INSERT INTO ip_labels (ip, mac, note, status, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(ip) DO UPDATE SET mac = excluded.mac, note = excluded.note, \
+             status = excluded.status, updated_at = excluded.updated_at",
+            params![ip, mac, note.trim(), status, now_ms()],
         )?;
         Ok(())
     }
@@ -1048,6 +1148,225 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         conn.execute("DELETE FROM ip_labels WHERE ip = ?1", params![ip])?;
         Ok(())
+    }
+
+    /// 规划 vs 实测差异审计：把静态绑定不符、全局 MAC 冲突、违规在线、
+    /// 未规划在线与已规划未在线汇总为可批量处理的差异清单。
+    pub fn audit(&self) -> anyhow::Result<AuditDto> {
+        let devices = self.list_devices()?;
+        let labels = self.label_map()?;
+        let mut mac_to_ips: HashMap<String, Vec<String>> = HashMap::new();
+        for d in &devices {
+            if let Some(mac) = &d.observed_mac
+                && !mac.is_empty()
+            {
+                mac_to_ips
+                    .entry(mac.clone())
+                    .or_default()
+                    .push(d.ip.clone());
+            }
+        }
+        let mut items: Vec<AuditItemDto> = Vec::new();
+        for d in &devices {
+            let label = labels.get(&d.ip);
+            let plan_status: &'static str = label
+                .map(|l| match l.status.as_str() {
+                    "reserved" => "reserved",
+                    "disabled" => "disabled",
+                    _ => "assigned",
+                })
+                .unwrap_or("unplanned");
+            let mut push = |kind: &'static str, severity: &'static str, reason: String| {
+                items.push(AuditItemDto {
+                    ip: d.ip.clone(),
+                    kind,
+                    severity,
+                    plan_status,
+                    label_mac: label.and_then(|l| l.mac.clone()),
+                    label_note: label.map(|l| l.note.clone()).unwrap_or_default(),
+                    observed_mac: d.observed_mac.clone(),
+                    online: d.online,
+                    reason,
+                });
+            };
+            if let Some(bound) = label.and_then(|l| l.mac.as_deref())
+                && let Some(actual) = d.observed_mac.as_deref()
+                && actual != bound
+            {
+                push(
+                    "mac_mismatch",
+                    "high",
+                    format!("实际 MAC {actual} 与绑定 {bound} 不一致"),
+                );
+            }
+            let conflict_ips: Vec<String> = d
+                .observed_mac
+                .as_ref()
+                .and_then(|mac| mac_to_ips.get(mac))
+                .filter(|ips| ips.len() > 1)
+                .cloned()
+                .unwrap_or_default();
+            if !conflict_ips.is_empty() {
+                let mut peers = conflict_ips;
+                peers.sort();
+                push(
+                    "mac_conflict",
+                    "high",
+                    format!(
+                        "MAC {} 同时出现在 {}",
+                        d.observed_mac.as_deref().unwrap_or(""),
+                        peers.join("、")
+                    ),
+                );
+            }
+            if d.online && matches!(plan_status, "disabled" | "reserved") {
+                let word = if plan_status == "disabled" {
+                    "禁用"
+                } else {
+                    "保留"
+                };
+                push(
+                    if plan_status == "disabled" {
+                        "disabled_online"
+                    } else {
+                        "reserved_online"
+                    },
+                    "high",
+                    format!("{word} IP 实际在线，与规划不符"),
+                );
+            }
+            if d.online && label.is_none() {
+                push(
+                    "unplanned_online",
+                    "medium",
+                    "已发现在线但尚未纳入规划".into(),
+                );
+            }
+        }
+        // 已规划（assigned）但从未发现或当前离线的 IP：提示排查或调整规划。
+        for (ip, label) in &labels {
+            if label.status == "assigned" {
+                let device = devices.iter().find(|d| d.ip == *ip);
+                if device.is_none_or(|d| !d.online) {
+                    items.push(AuditItemDto {
+                        ip: ip.clone(),
+                        kind: "planned_offline",
+                        severity: "low",
+                        plan_status: "assigned",
+                        label_mac: label.mac.clone(),
+                        label_note: label.note.clone(),
+                        observed_mac: device.and_then(|d| d.observed_mac.clone()),
+                        online: false,
+                        reason: "已规划设备当前未在线或尚未被发现".into(),
+                    });
+                }
+            }
+        }
+        let severity_rank = |s: &str| match s {
+            "high" => 0,
+            "medium" => 1,
+            _ => 2,
+        };
+        items.sort_by(|a, b| {
+            severity_rank(a.severity)
+                .cmp(&severity_rank(b.severity))
+                .then_with(|| a.ip.cmp(&b.ip))
+                .then_with(|| a.kind.cmp(b.kind))
+        });
+        let mut summary = AuditSummaryDto {
+            total: items.len(),
+            ..Default::default()
+        };
+        for it in &items {
+            match it.severity {
+                "high" => summary.high += 1,
+                "medium" => summary.medium += 1,
+                _ => summary.low += 1,
+            }
+            match it.kind {
+                "mac_mismatch" => summary.mac_mismatch += 1,
+                "mac_conflict" => summary.mac_conflict += 1,
+                "disabled_online" | "reserved_online" => summary.violation_online += 1,
+                "unplanned_online" => summary.unplanned_online += 1,
+                "planned_offline" => summary.planned_offline += 1,
+                _ => {}
+            }
+        }
+        Ok(AuditDto { items, summary })
+    }
+
+    /// 差异批量处理：按实测回填/修正绑定、纳入规划、调整规划状态或删除备注。
+    pub fn batch_labels(
+        &self,
+        action: &str,
+        ips: &[String],
+        status: Option<&str>,
+        note: Option<&str>,
+    ) -> anyhow::Result<usize> {
+        if ips.is_empty() || ips.len() > 1024 {
+            anyhow::bail!("批量处理 IP 数量需在 1~1024 之间");
+        }
+        let devices = self.list_devices()?;
+        let by_ip: HashMap<String, &DeviceDto> =
+            devices.iter().map(|d| (d.ip.clone(), d)).collect();
+        let labels = self.label_map()?;
+        let ts = now_ms();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let tx = conn.unchecked_transaction()?;
+        let mut affected = 0usize;
+        for ip in ips {
+            let device = by_ip.get(ip).copied();
+            let existing = labels.get(ip);
+            match action {
+                "adopt_mac" => {
+                    let Some(mac) = device.and_then(|d| d.observed_mac.as_deref()) else {
+                        continue;
+                    };
+                    let keep_note = existing.map(|l| l.note.as_str()).unwrap_or("");
+                    let keep_status = existing.map(|l| l.status.as_str()).unwrap_or("assigned");
+                    tx.execute(
+                        "INSERT INTO ip_labels (ip, mac, note, status, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                         ON CONFLICT(ip) DO UPDATE SET mac = excluded.mac, updated_at = excluded.updated_at",
+                        params![ip, mac, keep_note, keep_status, ts],
+                    )?;
+                    affected += 1;
+                }
+                "adopt_online" => {
+                    if !device.is_some_and(|d| d.online) {
+                        continue;
+                    }
+                    let mac = device.and_then(|d| d.observed_mac.as_deref());
+                    let keep_note = existing.map(|l| l.note.as_str()).unwrap_or("");
+                    tx.execute(
+                        "INSERT INTO ip_labels (ip, mac, note, status, updated_at) VALUES (?1, ?2, ?3, 'assigned', ?4) \
+                         ON CONFLICT(ip) DO UPDATE SET status = 'assigned', updated_at = excluded.updated_at",
+                        params![ip, mac, keep_note, ts],
+                    )?;
+                    affected += 1;
+                }
+                "set_status" => {
+                    let status = status.map(Self::normalize_status).unwrap_or("assigned");
+                    let mac = existing.and_then(|l| l.mac.as_deref());
+                    let keep_note = note.or(existing.map(|l| l.note.as_str())).unwrap_or("");
+                    tx.execute(
+                        "INSERT INTO ip_labels (ip, mac, note, status, updated_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                         ON CONFLICT(ip) DO UPDATE SET status = excluded.status, \
+                         note = excluded.note, updated_at = excluded.updated_at",
+                        params![ip, mac, keep_note, status, ts],
+                    )?;
+                    affected += 1;
+                }
+                "delete" => {
+                    affected += tx.execute("DELETE FROM ip_labels WHERE ip = ?1", params![ip])?;
+                }
+                _ => anyhow::bail!("不支持的批量操作: {action}"),
+            }
+        }
+        tx.commit()?;
+        Ok(affected)
     }
 
     pub fn events(&self, limit: usize, since: i64) -> anyhow::Result<Vec<EventDto>> {
@@ -2634,7 +2953,7 @@ mod tests {
             )
             .unwrap();
         store
-            .upsert_label("127.0.0.9", Some("aa:bb:cc:dd:ee:01"), "前台电脑")
+            .upsert_label("127.0.0.9", Some("aa:bb:cc:dd:ee:01"), "前台电脑", None)
             .unwrap();
         let labels = store.list_labels().unwrap();
         assert_eq!(labels.len(), 1);
@@ -2678,7 +2997,7 @@ mod tests {
         }
         // 将 10.0.0.1 绑定到 10.0.0.2 当前使用的 MAC，制造双重绑定不符。
         store
-            .upsert_label("10.0.0.1", Some("BB:BB:BB:BB:BB:02"), "前台")
+            .upsert_label("10.0.0.1", Some("BB:BB:BB:BB:BB:02"), "前台", None)
             .unwrap();
         let devices = store.list_devices().unwrap();
         assert!(
@@ -2698,6 +3017,153 @@ mod tests {
         assert_eq!(status.len(), 1);
         assert_eq!(status[0].observed_mac.as_deref(), Some("AA:AA:AA:AA:AA:01"));
         assert!(status[0].warning.is_some());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn audit_detects_planning_differences_and_mac_conflicts() {
+        let (store, path) = temp_store("plan_audit");
+        {
+            let conn = store.conn.lock().unwrap();
+            for (ip, mac, online) in [
+                ("10.0.0.1", "AA:AA:AA:AA:AA:01", 1),
+                ("10.0.0.2", "AA:AA:AA:AA:AA:01", 1), // 与 .1 全局 MAC 冲突
+                ("10.0.0.3", "BB:BB:BB:BB:BB:03", 1), // 禁用在线
+                ("10.0.0.4", "CC:CC:CC:CC:CC:04", 1), // 未规划在线
+                ("10.0.0.5", "DD:DD:DD:DD:DD:05", 0), // 已规划未在线
+                ("10.0.0.6", "EE:EE:EE:EE:EE:06", 1), // 静态绑定不符
+            ] {
+                conn.execute(
+                    "INSERT INTO devices (ip, ip_num, first_seen, last_seen, is_online, mac) \
+                     VALUES (?1, 0, 1000, 1000, ?2, ?3)",
+                    params![ip, online, mac],
+                )
+                .unwrap();
+            }
+        }
+        store
+            .upsert_label("10.0.0.3", None, "禁用设备", Some("disabled"))
+            .unwrap();
+        store
+            .upsert_label("10.0.0.5", None, "计划上线", Some("assigned"))
+            .unwrap();
+        store
+            .upsert_label(
+                "10.0.0.6",
+                Some("FF:FF:FF:FF:FF:06"),
+                "错绑",
+                Some("assigned"),
+            )
+            .unwrap();
+        let audit = store.audit().unwrap();
+        let kinds = |k: &str| audit.items.iter().filter(|i| i.kind == k).count();
+        assert_eq!(kinds("mac_conflict"), 2);
+        assert_eq!(kinds("mac_mismatch"), 1);
+        assert_eq!(kinds("disabled_online"), 1);
+        assert_eq!(kinds("unplanned_online"), 3);
+        assert_eq!(kinds("planned_offline"), 1);
+        assert_eq!(audit.summary.high, 4);
+        assert_eq!(audit.summary.total, audit.items.len());
+        // 告警同样注入设备 DTO，驱动格子闪烁
+        let devices = store.list_devices().unwrap();
+        assert_eq!(devices.len(), 6);
+        assert!(
+            devices
+                .iter()
+                .filter(|d| !matches!(d.ip.as_str(), "10.0.0.4" | "10.0.0.5"))
+                .all(|d| d.binding_warning.is_some())
+        );
+        assert!(
+            devices
+                .iter()
+                .find(|d| d.ip == "10.0.0.5")
+                .unwrap()
+                .binding_warning
+                .is_none()
+        );
+        let statuses = store.list_label_status().unwrap();
+        assert_eq!(
+            statuses.iter().find(|s| s.ip == "10.0.0.6").unwrap().status,
+            "assigned"
+        );
+        cleanup(&path);
+    }
+
+    #[test]
+    fn batch_labels_adopt_and_status_normalization() {
+        let (store, path) = temp_store("batch_labels");
+        {
+            let conn = store.conn.lock().unwrap();
+            for (ip, mac, online) in [
+                ("10.0.1.1", "AA:AA:AA:AA:AA:11", 1),
+                ("10.0.1.2", "BB:BB:BB:BB:BB:22", 1),
+                ("10.0.1.3", "CC:CC:CC:CC:CC:33", 0),
+            ] {
+                conn.execute(
+                    "INSERT INTO devices (ip, ip_num, first_seen, last_seen, is_online, mac) \
+                     VALUES (?1, 0, 1000, 1000, ?2, ?3)",
+                    params![ip, online, mac],
+                )
+                .unwrap();
+            }
+        }
+        store
+            .upsert_label("10.0.1.1", Some("00:00:00:00:00:00"), "前台", None)
+            .unwrap();
+        // 按实测修正绑定，保留备注与状态
+        assert_eq!(
+            store
+                .batch_labels("adopt_mac", &["10.0.1.1".into()], None, None)
+                .unwrap(),
+            1
+        );
+        let labels = store.label_map().unwrap();
+        assert_eq!(labels["10.0.1.1"].mac.as_deref(), Some("AA:AA:AA:AA:AA:11"));
+        assert_eq!(labels["10.0.1.1"].note, "前台");
+        assert_eq!(labels["10.0.1.1"].status, "assigned");
+        // 纳入规划仅处理在线 IP
+        assert_eq!(
+            store
+                .batch_labels(
+                    "adopt_online",
+                    &["10.0.1.2".into(), "10.0.1.3".into()],
+                    None,
+                    None
+                )
+                .unwrap(),
+            1
+        );
+        assert!(store.label_map().unwrap().contains_key("10.0.1.2"));
+        assert!(!store.label_map().unwrap().contains_key("10.0.1.3"));
+        // 状态规范化与删除
+        assert_eq!(
+            store
+                .batch_labels(
+                    "set_status",
+                    &["10.0.1.3".into()],
+                    Some("invalid-status"),
+                    None
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.label_map().unwrap()["10.0.1.3"].status, "assigned");
+        store
+            .batch_labels("set_status", &["10.0.1.3".into()], Some("reserved"), None)
+            .unwrap();
+        assert_eq!(store.label_map().unwrap()["10.0.1.3"].status, "reserved");
+        assert_eq!(
+            store
+                .batch_labels("delete", &["10.0.1.3".into()], None, None)
+                .unwrap(),
+            1
+        );
+        assert!(!store.label_map().unwrap().contains_key("10.0.1.3"));
+        assert!(
+            store
+                .batch_labels("unknown", &["10.0.1.1".into()], None, None)
+                .is_err()
+        );
         cleanup(&path);
     }
 

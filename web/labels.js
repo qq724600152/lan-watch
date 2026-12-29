@@ -44,7 +44,7 @@
           <h2 id="labels-title">IP / MAC / 备注（名字） <span class="dirty-badge" id="labels-dirty" hidden>未保存修改</span></h2>
           <button class="icon-btn" id="labels-close" type="button" aria-label="关闭">✕</button>
         </div>
-        <p class="drawer-desc">为指定 IP 配置静态 MAC 与名字备注。有备注时优先显示备注；若指定 IP 的实际 MAC 与绑定不符，或指定 MAC 出现在其它 IP，对应格子会橙红闪烁并给出原因。</p>
+        <p class="drawer-desc">为指定 IP 配置静态 MAC、名字备注与规划状态。有备注时优先显示备注；绑定不符、同 MAC 多 IP 冲突或禁用/保留 IP 在线时，对应格子橙红闪烁并提示原因。</p>
         <form id="labels-form">
           <div class="form-row">
             <label>IP<input type="text" id="labels-ip" placeholder="192.168.1.10" required></label>
@@ -52,9 +52,16 @@
           </div>
           <div class="form-row">
             <label>备注 / 名字<input type="text" id="labels-note" maxlength="64" placeholder="前台电脑"></label>
-            <button type="submit" class="btn btn-primary" id="labels-save">保存绑定</button>
+            <label>规划状态<select id="labels-status">
+              <option value="assigned">已分配（应在线）</option>
+              <option value="reserved">保留（不应在线）</option>
+              <option value="disabled">禁用（在线即违规）</option>
+            </select></label>
           </div>
-          <button type="button" class="btn" id="labels-clear">清空表单</button>
+          <div class="form-row">
+            <button type="submit" class="btn btn-primary" id="labels-save">保存规划</button>
+            <button type="button" class="btn" id="labels-clear">清空表单</button>
+          </div>
         </form>
         <div id="labels-list" class="label-list"></div>
         <p class="form-msg" id="labels-msg"></p>
@@ -69,6 +76,7 @@
         ip: $('labels-ip').value.trim(),
         mac: $('labels-mac').value.trim(),
         note: $('labels-note').value.trim(),
+        status: $('labels-status').value,
       };
       try {
         const res = await fetch('/api/labels', {
@@ -122,16 +130,20 @@
     if (btn) btn.addEventListener('click', () => open());
   }
 
+  const STATUS_TEXT = { assigned: '已分配', reserved: '保留', disabled: '禁用', unplanned: '未规划' };
+
   function clearForm() {
     $('labels-ip').value = '';
     $('labels-mac').value = '';
     $('labels-note').value = '';
+    $('labels-status').value = 'assigned';
   }
 
   function fillForm(item) {
     $('labels-ip').value = item.ip || '';
     $('labels-mac').value = item.mac || '';
     $('labels-note').value = item.note || '';
+    $('labels-status').value = STATUS_TEXT[item.status] ? item.status : 'assigned';
     markDirty(false);
     $('labels-note').focus();
   }
@@ -147,6 +159,7 @@
       <div class="label-item${item.warning ? ' mismatch' : ''}">
         <div class="label-info">
           <div><b class="mono">${esc(item.ip)}</b>
+            <span class="plan-tag plan-${esc(item.status || 'assigned')}">${esc(STATUS_TEXT[item.status] || '已分配')}</span>
             ${item.note ? `<b class="label-name">${esc(item.note)}</b>` : ''}
             ${item.mac ? `<span class="label-mac">绑定 ${esc(item.mac)}</span>` : ''}</div>
           ${item.observed_mac && item.observed_mac !== item.mac
@@ -209,5 +222,6 @@
     init(callback) { onChange = callback; mount(); },
     open,
     close,
+    reload: load,
   };
 })();

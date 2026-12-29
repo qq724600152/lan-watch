@@ -58,6 +58,15 @@ pub struct LabelPayload {
     pub ip: String,
     pub mac: Option<String>,
     pub note: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchLabelPayload {
+    pub action: String,
+    pub ips: Vec<String>,
+    pub status: Option<String>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,7 +126,9 @@ pub fn router(state: AppState) -> Router {
         .route("/occupancy", get(occupancy))
         .route("/access", get(access_classification))
         .route("/labels", get(list_labels).put(upsert_label))
-        .route("/labels/{ip}", delete(delete_label));
+        .route("/labels/batch", post(batch_labels))
+        .route("/labels/{ip}", delete(delete_label))
+        .route("/audit", get(audit));
 
     let guarded = Router::new()
         .nest("/api", public_api.merge(api))
@@ -134,6 +145,8 @@ pub fn router(state: AppState) -> Router {
         .route("/wall.css", get(wall_css))
         .route("/labels.js", get(labels_js))
         .route("/labels.css", get(labels_css))
+        .route("/audit.js", get(audit_js))
+        .route("/audit.css", get(audit_css))
         .merge(guarded)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(from_fn(security_headers))
@@ -327,6 +340,21 @@ async fn app_js() -> Response {
 
 async fn labels_js() -> Response {
     js(include_str!("../web/labels.js"))
+}
+
+async fn audit_js() -> Response {
+    js(include_str!("../web/audit.js"))
+}
+
+async fn audit_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../web/audit.css"),
+    )
+        .into_response()
 }
 
 async fn labels_css() -> Response {
@@ -646,18 +674,25 @@ async fn upsert_label(
     }
     let mac = normalize_mac(payload.mac.as_deref())?;
     let note = payload.note.unwrap_or_default().trim().to_string();
+    let status = payload
+        .status
+        .as_deref()
+        .map(crate::store::Store::normalize_status);
     if note.chars().count() > 64 || note.chars().any(|c| c.is_control()) {
         return Err(bad_request("备注需不超过 64 个字符且不含控制字符"));
     }
-    if mac.is_none() && note.is_empty() {
-        return Err(bad_request("请至少填写 MAC 或备注之一"));
+    if mac.is_none() && note.is_empty() && status.is_none() {
+        return Err(bad_request("请至少填写 MAC、备注或规划状态之一"));
     }
     let store = state.monitor.store.clone();
     let ip = ip.to_string();
-    tokio::task::spawn_blocking(move || store.upsert_label(&ip, mac.as_deref(), &note))
+    tokio::task::spawn_blocking(move || store.upsert_label(&ip, mac.as_deref(), &note, status))
         .await
         .map_err(|err| anyhow::anyhow!("保存 IP 备注任务失败: {err}"))??;
-    Ok(Json(json!({ "ok": true, "message": "IP 备注已保存" })))
+    state.monitor.trigger_scan();
+    Ok(Json(
+        json!({ "ok": true, "message": "IP 规划与备注已保存" }),
+    ))
 }
 
 async fn delete_label(
@@ -673,7 +708,63 @@ async fn delete_label(
     tokio::task::spawn_blocking(move || store.delete_label(&ip))
         .await
         .map_err(|err| anyhow::anyhow!("删除 IP 备注任务失败: {err}"))??;
+    state.monitor.trigger_scan();
     Ok(Json(json!({ "ok": true, "message": "IP 备注已删除" })))
+}
+
+async fn audit(State(state): State<AppState>) -> ApiResult<Json<crate::store::AuditDto>> {
+    let store = state.monitor.store.clone();
+    let data = tokio::task::spawn_blocking(move || store.audit())
+        .await
+        .map_err(|err| anyhow::anyhow!("规划审计查询任务失败: {err}"))??;
+    Ok(Json(data))
+}
+
+async fn batch_labels(
+    State(state): State<AppState>,
+    Json(payload): Json<BatchLabelPayload>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(
+        payload.action.as_str(),
+        "adopt_mac" | "adopt_online" | "set_status" | "delete"
+    ) {
+        return Err(bad_request("不支持的批量操作"));
+    }
+    if payload.ips.is_empty() || payload.ips.len() > 1024 {
+        return Err(bad_request("批量处理 IP 数量需在 1~1024 之间"));
+    }
+    for ip in &payload.ips {
+        if ip.trim().parse::<std::net::IpAddr>().is_err() {
+            return Err(bad_request(format!("非法 IP 地址: {ip}")));
+        }
+    }
+    if payload
+        .note
+        .as_deref()
+        .is_some_and(|n| n.chars().count() > 64 || n.chars().any(|c| c.is_control()))
+    {
+        return Err(bad_request("备注需不超过 64 个字符且不含控制字符"));
+    }
+    let store = state.monitor.store.clone();
+    let ips = payload
+        .ips
+        .iter()
+        .map(|s| s.trim().to_string())
+        .collect::<Vec<_>>();
+    let action = payload.action;
+    let status = payload.status;
+    let note = payload.note;
+    let affected = tokio::task::spawn_blocking(move || {
+        store.batch_labels(&action, &ips, status.as_deref(), note.as_deref())
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("批量处理任务失败: {err}"))??;
+    state.monitor.trigger_scan();
+    Ok(Json(json!({
+        "ok": true,
+        "affected": affected,
+        "message": format!("已处理 {affected} 个 IP"),
+    })))
 }
 
 async fn ws_handler(

@@ -120,6 +120,7 @@ code { background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 4px; 
 /* 纯色蒙层避免抽屉滚动时整屏 backdrop-filter 每帧重新合成 */
 .overlay { position: fixed; inset: 0; background: rgba(4,8,18,.78); display: flex; z-index: 50; }
 #auth-overlay { z-index: 300; }
+#btn-audit.audit-alert { border-color: rgba(255,107,122,.8); color: #ff8b99; background: rgba(255,107,122,.12); }
 .overlay[hidden] { display: none; }
 .drawer { margin-left: auto; height: 100%; width: min(430px, 100%); background: var(--panel); border-left: 1px solid var(--line); padding: 24px; overflow-y: auto; }
 .drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 14px; }
