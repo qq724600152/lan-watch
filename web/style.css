@@ -60,6 +60,11 @@ body {
 .kpi-value { font-size: 30px; font-weight: 750; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
 .kpi-sub { color: var(--muted); font-size: 11px; }
 .green { color: var(--green); } .cyan { color: var(--cyan); } .violet { color: var(--violet); } .amber { color: var(--amber); }
+/* CSP style-src 'self' 会拦截注入 HTML 里的 style="..." 属性：颜色一律走工具类。 */
+.red { color: var(--red); } .muted { color: var(--muted); } .white { color: #f5f7ff; } .orange { color: #ff9f43; }
+.q-long_online { color: var(--green); } .q-occasional { color: var(--violet); }
+.q-abnormal { color: var(--amber); } .q-long_offline { color: var(--muted); }
+.table-empty { text-align: center; color: var(--muted); padding: 30px; }
 
 .grid-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 18px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; min-width: 0; }

@@ -20,6 +20,26 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // 弹窗内 Tab 焦点陷阱：把 Tab 循环限制在抽屉控件内（/wall 等页面没有主看板的全局陷阱）。
+  function trapTab(event, overlay) {
+    const items = [...overlay.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    )].filter((el) => el.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    } else if (!overlay.contains(document.activeElement)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   function mount() {
     if (mounted) return;
     mounted = true;
@@ -60,7 +80,13 @@
     $('audit-close').addEventListener('click', () => close());
     overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !overlay.hidden && !event.defaultPrevented) {
+      if (overlay.hidden) return;
+      if (event.key === 'Tab') {
+        if (event.defaultPrevented) return;
+        trapTab(event, overlay);
+        return;
+      }
+      if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
         close();
       }
@@ -169,12 +195,18 @@
   async function load() {
     try {
       const res = await fetch('/api/audit', { cache: 'no-store' });
-      if (!res.ok) return;
+      if (!res.ok) {
+        notify(`读取规划审计失败（HTTP ${res.status}）`, true);
+        return;
+      }
       const data = await res.json();
       items = data.items || [];
       summary = data.summary || {};
       render();
-    } catch (err) { console.error('读取规划审计失败:', err); }
+    } catch (err) {
+      console.error('读取规划审计失败:', err);
+      notify(`读取规划审计失败: ${err.message}`, true);
+    }
   }
 
   function close(force = false) {

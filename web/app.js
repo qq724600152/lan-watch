@@ -519,7 +519,8 @@
       const va = cmpVal(a, sortState.key);
       const vb = cmpVal(b, sortState.key);
       const delta = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
-      return (delta || a.ip.localeCompare(b.ip)) * sortState.dir;
+      // 同值时按补零 IP 序兜底，避免 192.168.1.10 排在 192.168.1.9 前面。
+      return (delta || ipSortKey(a.ip).localeCompare(ipSortKey(b.ip))) * sortState.dir;
     });
     $('device-count').textContent = `${rows.length} / ${devices.length} 条`;
     // 清单默认折叠：折叠时仅更新计数，不生成几百行不可见 DOM。
@@ -532,7 +533,7 @@
       tbody.replaceChildren();
       const empty = document.createElement('tr');
       empty.dataset.empty = '1';
-      empty.innerHTML = '<td colspan="11" style="text-align:center;color:var(--muted);padding:30px">没有匹配的设备</td>';
+      empty.innerHTML = '<td colspan="11" class="table-empty">没有匹配的设备</td>';
       tbody.appendChild(empty);
       return;
     }
@@ -568,7 +569,7 @@
 
   function gridTooltipHtml(slot, domain) {
     const status = !slot.discovered ? '未发现' : slot.online ? '在线' : '离线';
-    const color = !slot.discovered ? '#8c9ab4' : slot.online ? '#2fe0a6' : '#ff6b7a';
+    const statusCls = !slot.discovered ? 'muted' : slot.online ? 'green' : 'red';
     const method = ({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[slot.method] || '--';
     const device = (snapshot?.devices || []).find((d) => d.ip === slot.ip);
     const recent = (snapshot?.recent_events || [])
@@ -578,18 +579,18 @@
       .map((event) => `${fmtTime(event.ts)} ${event.kind === 'online' ? '上线' : '离线'}`)
       .join(' · ');
     const activity = slot.recent_offline
-      ? '<span style="color:#ff9f43">刚离线 30 分钟内</span>'
+      ? '<span class="orange">刚离线 30 分钟内</span>'
       : slot.recent_mac_change
-        ? '<span style="color:#f5f7ff">48h 内 MAC/设备变化</span>'
+        ? '<span class="white">48h 内 MAC/设备变化</span>'
         : '无';
     return `
-      <h4>${esc(slot.ip)} <span style="color:${color}">${status}</span></h4>
+      <h4>${esc(slot.ip)} <span class="${statusCls}">${status}</span></h4>
       <div class="row"><span>所属域</span><b>${esc(domain.name)}</b></div>
       ${slot.binding_warning ? `<div class="row"><span>绑定提示</span><b class="binding-flag">⚠ ${esc(slot.binding_warning)}</b></div>` : ''}
       <div class="row"><span>近期标记</span><b>${activity}</b></div>
       <div class="row"><span>主机名</span><b>${esc(slot.hostname || '--')}</b></div>
       ${slot.note
-        ? `<div class="row"><span>备注</span><b style="color:var(--cyan)">${esc(slot.note)}</b></div>`
+        ? `<div class="row"><span>备注</span><b class="cyan">${esc(slot.note)}</b></div>`
         : `<div class="row"><span>MAC</span><b>${esc(slot.mac || '--')} ${accessBadgeHtml(slot.mac)}</b></div>
            ${(() => {
              const info = accessInfoForMac(slot.mac);
@@ -753,8 +754,8 @@
     $('grid-meta').innerHTML = `
       <span>总槽位 <b>${total}</b></span>
       <span>已发现 <b>${discovered}</b></span>
-      <span>在线 <b style="color:var(--green)">${online}</b></span>
-      <span>离线 <b style="color:var(--red)">${discovered - online}</b></span>
+      <span>在线 <b class="green">${online}</b></span>
+      <span>离线 <b class="red">${discovered - online}</b></span>
       <span>当前域 <b>${esc(currentDomain === 'all' ? '全部域' : currentDomain)}</b></span>
       <span>刷新时间 <b>${data.generated_at ? esc(fmtTime(data.generated_at)) : '--'}</b></span>`;
     // 悬浮提示不再因推送强制消失：若原格子仍存在则原地刷新内容。
@@ -798,16 +799,23 @@
 
   // 同一帧内的多路推送（WS + 轮询 + 配置补拉）合并为一次渲染，
   // 且拒绝旧 generated_at 覆盖较新快照。
+  let renderToken = 0;
   function scheduleRender(data) {
     if (!data || (latestRenderData?.generated_at && data.generated_at
       && data.generated_at < latestRenderData.generated_at)) return;
     latestRenderData = data;
     if (renderQueued) return;
     renderQueued = true;
-    requestAnimationFrame(() => {
+    const token = ++renderToken;
+    // rAF 与定时器双通道：窗口被遮挡/最小化时浏览器可能挂起 rAF（timer 正常），
+    // 单靠 rAF 会让看板画面滞留旧数据；token + renderQueued 保证只渲染一次。
+    const flush = () => {
+      if (token !== renderToken || !renderQueued) return;
       renderQueued = false;
       render(latestRenderData);
-    });
+    };
+    requestAnimationFrame(flush);
+    setTimeout(flush, 250);
   }
 
   let lastAuditBadgeAt = 0;
@@ -1068,8 +1076,8 @@
       const last = (occupancy.bucket_online || []).length - 1;
       $('occ-summary').innerHTML = `
         <div><span>IP 总数</span><b>${esc(num(s.ip_count))}</b></div>
-        <div><span>当前在线</span><b style="color:var(--green)">${esc(num(s.online_now))}</b></div>
-        <div><span>当前离线</span><b style="color:var(--red)">${esc(num(s.offline_now))}</b></div>
+        <div><span>当前在线</span><b class="green">${esc(num(s.online_now))}</b></div>
+        <div><span>当前离线</span><b class="red">${esc(num(s.offline_now))}</b></div>
         <div><span>完全在线 IP</span><b>${esc(num(s.full_online_count))}</b></div>
         <div><span>长期在线 IP</span><b>${esc(num(s.long_online_count))}</b></div>
         <div><span>上线 / 下线次数</span><b>${esc(num(s.total_up))} / ${esc(num(s.total_down))}</b></div>
@@ -1111,7 +1119,7 @@
             .map((event) => `${fmtTime(event.ts)} ${event.kind === 'online' ? '上线' : '离线'}`)
             .join(' · ');
           return `
-            <b class="mono">${esc(row.ip)}</b> <span style="color:${quad.color}">${quad.label}</span><br/>
+            <b class="mono">${esc(row.ip)}</b> <span class="q-${esc(quad.key)}">${quad.label}</span><br/>
             主机名：${esc(row.hostname || '--')}<br/>
             MAC：${esc(row.mac || '--')}<br/>
             在线率：<b>${rate.toFixed(1)}%</b>（${esc(num(row.online_buckets))}/${esc(num(row.known_buckets))} 已知桶 / 共 ${esc((occupancy.buckets || []).length)} 桶）<br/>
@@ -1201,8 +1209,8 @@
     lastAccessSignature = sig;
     $('access-summary').innerHTML = `
       <div><span>统计窗口</span><b>${esc(access.window_label || '最近 24 小时')}</b></div>
-      <div><span>LAN 接入</span><b style="color:var(--green)">${esc(num(access.lan_count))}</b></div>
-      <div><span>疑似 WiFi 接入</span><b style="color:var(--amber)">${esc(num(access.wifi_count))}</b></div>
+      <div><span>LAN 接入</span><b class="green">${esc(num(access.lan_count))}</b></div>
+      <div><span>疑似 WiFi 接入</span><b class="amber">${esc(num(access.wifi_count))}</b></div>
       <div><span>样本不足</span><b>${esc(unknown)}</b></div>`;
     const box = $('access-list');
     const scroll = box.scrollTop;
@@ -1263,7 +1271,7 @@
       `首次发现 ${fmtDateTime(device.first_seen)}`,
     ].filter(Boolean).join(' · ');
     $('detail-stats').innerHTML = `
-      <div><span>当前状态</span><b class="${device.online ? 'green' : 'cyan'}" style="color:${device.online ? 'var(--green)' : 'var(--red)'}">${device.online ? '在线' : '离线'}</b></div>
+      <div><span>当前状态</span><b class="${device.online ? 'green' : 'red'}">${device.online ? '在线' : '离线'}</b></div>
       <div><span>累计在线</span><b>${esc(fmtDuration(device.total_online_ms))}</b></div>
       <div><span>可用率</span><b>${esc(pct(device.availability))}</b></div>
       <div><span>上线次数 / 最近延迟</span><b>${esc(num(device.sessions))} / ${esc(fmtLatency(device.latency_ms))}</b></div>`;
@@ -1335,7 +1343,7 @@
     box.innerHTML = rows.map((usage) => {
       const end = usage.end_ts
         ? esc(fmtFullTime(usage.end_ts))
-        : '<span style="color:var(--green)">进行中</span>';
+        : '<span class="green">进行中</span>';
       const span = fmtDuration((usage.end_ts || Date.now()) - usage.start_ts);
       return `
         <div class="detail-row">
@@ -1518,7 +1526,9 @@
     });
     document.addEventListener('keydown', (event) => {
       // 弹窗内 Tab 焦点陷阱，防止穿透到背景控件。
+      // labels/audit 自带同构陷阱（供 /wall 使用）：已处理过的 Tab 不再重复跳动焦点。
       if (event.key === 'Tab') {
+        if (event.defaultPrevented) return;
         const overlay = ['audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay']
           .map((id) => $(id)).find((o) => o && !o.hidden)
           || (!$('auth-overlay').hidden ? $('auth-overlay') : null);

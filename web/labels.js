@@ -28,6 +28,26 @@
     if (typeof window.showToast === 'function') window.showToast(message);
   }
 
+  // 弹窗内 Tab 焦点陷阱：把 Tab 循环限制在抽屉控件内（/wall 等页面没有主看板的全局陷阱）。
+  function trapTab(event, overlay) {
+    const items = [...overlay.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+    )].filter((el) => el.offsetParent !== null);
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    } else if (!overlay.contains(document.activeElement)) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
   function mount() {
     if (mounted) return;
     mounted = true;
@@ -99,7 +119,13 @@
     $('labels-close').addEventListener('click', close);
     overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !overlay.hidden && !event.defaultPrevented) {
+      if (overlay.hidden) return;
+      if (event.key === 'Tab') {
+        if (event.defaultPrevented) return;
+        trapTab(event, overlay);
+        return;
+      }
+      if (event.key === 'Escape' && !event.defaultPrevented) {
         event.preventDefault();
         close();
       }
@@ -176,11 +202,17 @@
   async function load() {
     try {
       const res = await fetch('/api/labels', { cache: 'no-store' });
-      if (!res.ok) return;
+      if (!res.ok) {
+        notify(`读取 IP 规划失败（HTTP ${res.status}）`, true);
+        return;
+      }
       const data = await res.json();
       items = data.items || [];
       renderList();
-    } catch (err) { console.error('读取 IP 备注失败:', err); }
+    } catch (err) {
+      console.error('读取 IP 备注失败:', err);
+      notify(`读取 IP 规划失败: ${err.message}`, true);
+    }
   }
 
   function confirmDiscard() {
@@ -202,7 +234,17 @@
   async function open(ip) {
     mount();
     const overlay = $('labels-overlay');
-    if (!overlay.hidden && !confirmDiscard()) return;
+    if (!overlay.hidden) {
+      // 已打开时只切换表单/刷新列表：绝不能重新记录 lastFocused / savedOverflow，
+      // 否则关闭后 body 仍被锁为 overflow:hidden（页面无法滚动）且焦点还原到隐藏元素。
+      if (ip && !confirmDiscard()) return;
+      await load();
+      if (ip) {
+        const item = items.find((row) => row.ip === ip);
+        fillForm(item || { ip, mac: '', note: '' });
+      }
+      return;
+    }
     lastFocused = document.activeElement;
     savedOverflow = document.body.style.overflow;
     overlay.hidden = false;

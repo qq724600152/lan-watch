@@ -202,9 +202,12 @@
       const cur = resolveCell(entry, cursor);
       const v = cur.v;
       const cells = cur.cells;
-      const prev = cursor > 0 ? resolveCell(entry, cursor - 1).v : 0;
+      // 首个时间片没有「上一片 / 基线」可用：以当前状态自身作参照，
+      // 否则第 0 片会把所有在线格误报为「↑上线 / 较基准↑」并整屏闪烁
+      // （与 KPI 的 bucket_up[0]、k-diff=0 口径保持一致，轮播回绕到起点时不再全屏脉冲）。
+      const prev = cursor > 0 ? resolveCell(entry, cursor - 1).v : v;
       const baseIdx = compareMode === 'start' ? 0 : cursor - 1;
-      const base = compareMode !== 'none' && baseIdx >= 0 ? resolveCell(entry, baseIdx).v : 0;
+      const base = compareMode !== 'none' && baseIdx >= 0 ? resolveCell(entry, baseIdx).v : v;
       // 快照补全的状态并非 occupancy 记录的时间片翻转，不制造闪烁与快讯，
       // 以免与 bucket_up / bucket_down 和tooltip口径矛盾。
       const justOn = !cur.patched && v === 1 && prev !== 1;
@@ -216,6 +219,7 @@
       const info = rowChangeInfo(entry.ip, cells, cursor);
       const when = info.idx >= 0 ? fmtAgo(buckets[info.idx], toTs) : '';
       const state = v === 1 ? 'on' : v === 2 ? 'off' : 'unknown';
+      entry.state = state;
       const quiet = onlyChange && !justOn && !justOff && !diffUp && !diffDown;
       // 有备注时优先显示名字备注，不再显示 MAC；格子主体突出变化标记与备注。
       const host = entry.slot.note || entry.slot.hostname || entry.slot.mac || '';
@@ -260,7 +264,19 @@
       parts.push(`<span class="tick ${c.kind}"><b class="mono">${esc(c.ip)}</b> ${c.kind === 'on' ? '↑ 上线' : '↓ 掉线'}</span>`);
     }
     if (changes.length > 8) parts.push(`<span class="tick">…另有 ${changes.length - 8} 台</span>`);
-    if (!changes.length) parts.push(`<span class="tick">本时间片无状态变化 · 对比基准：${label}</span>`);
+    if (!changes.length) {
+      if (cursor === 0) {
+        // 首片没有上一片可对比：不谎报「无变化」，直接给出本片事件计数（与 KPI k-up/k-down 同源）。
+        const ups = occupancy?.bucket_up || [];
+        const downs = occupancy?.bucket_down || [];
+        const hasEvents = (ups[0] || 0) + (downs[0] || 0) > 0;
+        parts.push(hasEvents
+          ? `<span class="tick">首片无上一时间片基线 · 事件 ↑${ups[0] || 0} ↓${downs[0] || 0}</span>`
+          : '<span class="tick">首片无上一时间片基线</span>');
+      } else {
+        parts.push(`<span class="tick">本时间片无状态变化 · 对比基准：${label}</span>`);
+      }
+    }
     box.innerHTML = parts.join('');
   }
 
@@ -333,11 +349,11 @@
     const o = occupancy;
     if (!o) return;
     // KPI 与可见格子严格一致：0=未采集始终显示灰，已发现离线显示红。
+    // 状态由 updateGrid 单遍写入 entry.state，避免每帧对 4096 个格子做 className 字符串匹配。
     let on = 0, off = 0, unknown = 0;
     for (const entry of slotEls.values()) {
-      const cls = entry.el.className;
-      if (cls.includes('wall-slot on')) on++;
-      else if (cls.includes('wall-slot off')) off++;
+      if (entry.state === 'on') on++;
+      else if (entry.state === 'off') off++;
       else unknown++;
     }
     const total = slotEls.size || o.summary?.ip_count || 0;
@@ -360,7 +376,7 @@
     }
     const macChanged = [...slotEls.values()].filter((e) => e.slot.recent_mac_change).length;
     $('k-cursor').textContent = fmtFull(o.buckets?.[cursor]);
-    $('k-context').textContent = `第 ${cursor + 1} / ${o.buckets.length} 片 · ${bucketSecs / 60} 分钟`;
+    $('k-context').textContent = `第 ${cursor + 1} / ${(o.buckets || []).length} 片 · ${bucketSecs / 60} 分钟`;
     $('k-online').textContent = on;
     $('k-offline').textContent = off;
     $('k-total').textContent = `共 ${total} 个 IP（未发现 ${unknown}）· 可用率 ${total ? ((on / total) * 100).toFixed(1) : '0.0'}%`;
@@ -380,9 +396,10 @@
       : '';
     $('wall-sub').textContent = `${o.subnet} · 实际覆盖 ${spanText}${clampNote} · ${bucketSecs / 60} 分钟时间片`;
     $('axis-from').textContent = fmtFull(o.buckets?.[0]);
-    $('axis-mid').textContent = fmtFull(o.buckets?.[Math.floor(cursor / 2)]);
+    // 中点是整条时间轴的几何中点，不随游标移动（原先取 cursor/2 会在拖动时漂移）。
+    $('axis-mid').textContent = fmtFull(o.buckets?.[Math.floor(Math.max(0, (o.buckets?.length || 1) - 1) / 2)]);
     $('axis-to').textContent = fmtFull(o.buckets?.[o.buckets.length - 1]);
-    $('time-slider').max = String(Math.max(0, o.buckets.length - 1));
+    $('time-slider').max = String(Math.max(0, (o.buckets || []).length - 1));
     $('time-slider').value = String(cursor);
   }
   function renderAll(flash = false) {
@@ -612,22 +629,22 @@
     const cur = resolveCell(entry, cursor);
     const cells = cur.cells;
     const v = cur.v;
-    const state = v === 1 ? '<span style="color:var(--green)">在线</span>'
-      : v === 2 ? '<span style="color:var(--red)">离线</span>' : '未发现';
+    const state = v === 1 ? '<span class="green">在线</span>'
+      : v === 2 ? '<span class="red">离线</span>' : '未发现';
     const info = rowChangeInfo(entry.ip, cells, cursor);
     const changeAt = info.idx >= 0 ? fmtFull(occupancy?.buckets?.[info.idx]) : '所选区间内无变化';
-    let html = `<h4 class="mono">${esc(entry.ip)} <span style="color:var(--muted);font-size:11px">${esc(entry.domain)}</span></h4>` +
+    let html = `<h4 class="mono">${esc(entry.ip)} <span class="dom-tag">${esc(entry.domain)}</span></h4>` +
       `<div class="row"><span>当前时间片状态</span><b>${state}（${esc(fmtFull(occupancy?.buckets?.[cursor]))}）</b></div>` +
       `<div class="row"><span>最近变动时间</span><b>${esc(changeAt)}</b></div>` +
       (entry.slot.binding_warning
         ? `<div class="row"><span>绑定提示</span><b class="binding-flag">⚠ ${esc(entry.slot.binding_warning)}</b></div>` : '') +
       `<div class="row"><span>区间波动次数 / 在线率</span><b>${rowChangeInfo(entry.ip, cells, (occupancy?.buckets?.length || 1) - 1).changes} 次 / ${occupancyRate(row).toFixed(1)}%</b></div>` +
       (entry.slot.note
-        ? `<div class="row"><span>备注</span><b style="color:var(--cyan)">${esc(entry.slot.note)}</b></div>`
+        ? `<div class="row"><span>备注</span><b class="cyan">${esc(entry.slot.note)}</b></div>`
         : (entry.slot.mac ? `<div class="row"><span>MAC</span><b class="mono">${esc(entry.slot.mac)}</b></div>` : '')) +
       (entry.slot.hostname ? `<div class="row"><span>主机名</span><b>${esc(entry.slot.hostname)}</b></div>` : '') +
-      (entry.slot.recent_mac_change ? '<div class="row"><span>48h MAC/设备变化</span><b style="color:var(--violet)">是</b></div>' : '') +
-      (entry.slot.recent_offline ? '<div class="row"><span>刚离线标记</span><b style="color:var(--amber)">30 分钟内</b></div>' : '');
+      (entry.slot.recent_mac_change ? '<div class="row"><span>48h MAC/设备变化</span><b class="violet">是</b></div>' : '') +
+      (entry.slot.recent_offline ? '<div class="row"><span>刚离线标记</span><b class="amber">30 分钟内</b></div>' : '');
     tip.innerHTML = html;
     tip.hidden = false;
     const left = Math.min(event.clientX + 14, window.innerWidth - tip.offsetWidth - 12);
@@ -644,11 +661,11 @@
           changes.push(`${fmtFull(usage[i].start_ts)} ${usage[i - 1].mac}→${usage[i].mac}`);
         }
       }
-      if (changes.length) {
+      if (changes.length && !tip.querySelector('.mac-detail')) {
         const div = document.createElement('div');
-        div.className = 'row';
+        div.className = 'row mac-detail';
         div.style.marginTop = '4px';
-        div.innerHTML = `<span>MAC 变更明细</span><b style="color:var(--violet);max-width:220px;text-align:right">${esc(changes.slice(-3).join('；'))}</b>`;
+        div.innerHTML = `<span>MAC 变更明细</span><b class="mac-detail-val">${esc(changes.slice(-3).join('；'))}</b>`;
         tip.appendChild(div);
       }
     });
