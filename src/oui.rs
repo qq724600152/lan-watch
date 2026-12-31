@@ -48,7 +48,12 @@ fn normalize(mac: &str) -> Option<String> {
 
 /// 加载用户扩展的 OUI 映射文件（`前缀或完整MAC,厂商`，`#` 开头为注释）。
 /// 返回成功导入的条目数；重复前缀以最后一次为准。
+/// 文件超过 8 MiB 拒绝加载，防止误放的巨型文件拖垮启动。
 pub fn load_extra_file(path: &Path) -> anyhow::Result<usize> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > 8 * 1024 * 1024 {
+        anyhow::bail!("oui.csv 超过 8 MiB 上限，拒绝加载");
+    }
     let mut map = HashMap::new();
     let text = std::fs::read_to_string(path)?;
     for line in text.lines() {
@@ -99,6 +104,17 @@ mod tests {
         assert_eq!(lookup("b8:27:eb:11:22:33").as_deref(), Some("Raspberry Pi"));
         assert_eq!(lookup("aa:bb:cc:dd:ee:ff"), None);
         assert_eq!(lookup("not-a-mac"), None);
+    }
+
+    #[test]
+    fn oversized_extra_file_is_rejected() {
+        let path =
+            std::env::temp_dir().join(format!("lan-watch-oui-huge-{}.csv", std::process::id()));
+        let line = "00:11:22,测试厂商\n";
+        let content = line.repeat(900_000); // > 8 MiB
+        std::fs::write(&path, content).unwrap();
+        assert!(load_extra_file(&path).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

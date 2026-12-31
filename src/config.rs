@@ -393,6 +393,11 @@ impl Config {
         self.arp_refresh_every = self.arp_refresh_every.clamp(1, 3600);
         self.arp_probe_timeout_ms = self.arp_probe_timeout_ms.clamp(80, 3000);
         self.offline_check_secs = self.offline_check_secs.clamp(1, 60);
+        // f64.clamp 对 NaN 原样返回（比较恒为 false）：TOML 手写 `nan` 会让
+        // 接入类型判定全部失效，必须显式拒绝非有限值。
+        if !self.lan_online_rate_min.is_finite() {
+            anyhow::bail!("lan_online_rate_min 必须是有限数值");
+        }
         self.lan_online_rate_min = self.lan_online_rate_min.clamp(0.5, 1.0);
         self.wifi_min_online_events = self.wifi_min_online_events.clamp(1, 1000);
         self.short_session_secs = self.short_session_secs.clamp(30, 3600);
@@ -908,6 +913,22 @@ mod tests {
         assert!(!backup_text.contains("scan_interval_secs = 15"));
         fs::remove_file(&path).unwrap();
         let _ = fs::remove_file(path.with_extension("toml.bak"));
+    }
+
+    #[test]
+    fn nan_rate_is_rejected_not_clamped() {
+        // TOML 允许 `nan`/`inf` 浮点字面量：f64::clamp 对 NaN 原样返回，
+        // 必须显式拒绝，避免接入类型判定全部失效。
+        let mut cfg = Config {
+            lan_online_rate_min: f64::NAN,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config {
+            lan_online_rate_min: f64::INFINITY,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
