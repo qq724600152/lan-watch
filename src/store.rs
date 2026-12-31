@@ -94,6 +94,26 @@ pub struct CertStatusDto {
     pub checked_at: i64,
 }
 
+/// 域名注册数据状态（RDAP 到期 + DNS 服务商）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DomainStatusDto {
+    pub host: String,
+    pub ok: bool,
+    pub source: String,
+    pub expiration: Option<i64>,
+    pub days_left: Option<i64>,
+    pub statuses: Vec<String>,
+    pub registrar: Option<String>,
+    pub nameservers: Vec<String>,
+    pub dns_provider: Option<String>,
+    /// ok / warn / critical / expired / error / not_applicable / no_data
+    pub severity: String,
+    pub checked_at: i64,
+    pub last_error: Option<String>,
+    pub last_error_at: Option<i64>,
+    pub error_count: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CertSummaryDto {
     pub total: usize,
@@ -477,6 +497,22 @@ impl Store {
                 fingerprint TEXT,
                 checked_at INTEGER NOT NULL,
                 PRIMARY KEY (host, port)
+            );
+
+            CREATE TABLE IF NOT EXISTS domain_status (
+                host TEXT PRIMARY KEY,
+                ok INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT 'rdap',
+                expiration INTEGER,
+                days_left INTEGER,
+                statuses TEXT,
+                registrar TEXT,
+                nameservers TEXT,
+                dns_provider TEXT,
+                checked_at INTEGER NOT NULL,
+                last_error TEXT,
+                last_error_at INTEGER,
+                error_count INTEGER NOT NULL DEFAULT 0
             );
             "#,
         )?;
@@ -1251,14 +1287,168 @@ impl Store {
                 params![host, *port as i64, ts],
             )?;
         }
-        // 被移除的目标同步清掉旧状态，避免幽灵条目。
+        // 被移除的目标同步清掉旧状态与域名数据，避免幽灵条目。
         tx.execute(
             "DELETE FROM cert_status WHERE NOT EXISTS \
              (SELECT 1 FROM cert_targets t WHERE t.host = cert_status.host AND t.port = cert_status.port)",
             [],
         )?;
+        tx.execute(
+            "DELETE FROM domain_status WHERE NOT EXISTS \
+             (SELECT 1 FROM cert_targets t WHERE t.host = domain_status.host)",
+            [],
+        )?;
         tx.commit()?;
         Ok(affected)
+    }
+
+    /// 写入域名注册数据。可靠性纪律：
+    /// - 探测**成功**才整体覆盖主数据（expiration/nameservers/provider…）；
+    /// - 探测**失败**绝不触碰已确认的真实数据，只追加 last_error / error_count；
+    /// - 首次失败插入仅含错误的基线行，前端按 error 态展示。
+    pub fn upsert_domain_status(
+        &self,
+        host: &str,
+        info: &crate::rdap::DomainInfo,
+    ) -> anyhow::Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let now = now_ms();
+        if info.ok {
+            conn.execute(
+                "INSERT INTO domain_status (host, ok, source, expiration, days_left, statuses, \
+                 registrar, nameservers, dns_provider, checked_at, last_error, last_error_at, error_count) \
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, 0) \
+                 ON CONFLICT(host) DO UPDATE SET ok = 1, source = excluded.source, \
+                 expiration = excluded.expiration, days_left = excluded.days_left, \
+                 statuses = excluded.statuses, registrar = excluded.registrar, \
+                 nameservers = excluded.nameservers, dns_provider = excluded.dns_provider, \
+                 checked_at = excluded.checked_at, last_error = NULL, last_error_at = NULL, \
+                 error_count = 0",
+                params![
+                    host,
+                    info.source,
+                    info.expiration,
+                    info.days_left,
+                    serde_json::to_string(&info.statuses)?,
+                    info.registrar,
+                    serde_json::to_string(&info.nameservers)?,
+                    info.dns_provider,
+                    now,
+                ],
+            )?;
+        } else {
+            let error = info.error.clone().unwrap_or_default();
+            conn.execute(
+                "INSERT INTO domain_status (host, ok, source, expiration, days_left, statuses, \
+                 registrar, nameservers, dns_provider, checked_at, last_error, last_error_at, error_count) \
+                 VALUES (?1, 0, ?2, NULL, NULL, '[]', NULL, '[]', NULL, ?3, ?4, ?3, 1) \
+                 ON CONFLICT(host) DO UPDATE SET ok = 0, last_error = excluded.last_error, \
+                 last_error_at = excluded.last_error_at, \
+                 error_count = domain_status.error_count + 1",
+                params![host, info.source, now, error],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 域名注册数据列表；以监测目标为基准（IP 目标合成 not_applicable 条目），
+    /// 告警分级按配置阈值，未查过的为 no_data。
+    pub fn list_domain_status(
+        &self,
+        warn_days: u32,
+        critical_days: u32,
+    ) -> anyhow::Result<Vec<DomainStatusDto>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT t.host, COALESCE(d.ok, 1), COALESCE(d.source, 'not_applicable'), \
+             d.expiration, d.days_left, d.statuses, d.registrar, d.nameservers, d.dns_provider, \
+             COALESCE(d.checked_at, 0), d.last_error, d.last_error_at, COALESCE(d.error_count, 0) \
+             FROM cert_targets t \
+             LEFT JOIN domain_status d ON d.host = t.host \
+             ORDER BY t.host",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<i64>>(11)?,
+                    row.get::<_, i64>(12)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut items = Vec::with_capacity(rows.len());
+        for (
+            host,
+            ok,
+            source,
+            expiration,
+            days_left,
+            statuses,
+            registrar,
+            nameservers,
+            provider,
+            checked_at,
+            last_error,
+            last_error_at,
+            error_count,
+        ) in rows
+        {
+            let statuses_list: Vec<String> = statuses
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            let ns_list: Vec<String> = nameservers
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            let severity = if source == "not_applicable" {
+                // 无 domain_status 行的合成条目：区分「IP 目标不适用」与「域名尚未检查」
+                if crate::rdap::is_registrable_domain(&host) {
+                    "no_data".to_string()
+                } else {
+                    "not_applicable".to_string()
+                }
+            } else if expiration.is_some() {
+                // 有已确认的真实数据：即使最近一次检查失败，也按到期时间分级展示
+                //（前端会以 last_error / error_count 标注「数据为上次成功结果」）
+                crate::certs::severity(days_left.unwrap(), warn_days, critical_days).to_string()
+            } else if ok == 0 {
+                "error".to_string()
+            } else {
+                "no_data".to_string()
+            };
+            items.push(DomainStatusDto {
+                host,
+                ok: ok == 1,
+                source,
+                expiration,
+                days_left,
+                statuses: statuses_list,
+                registrar,
+                nameservers: ns_list,
+                dns_provider: provider,
+                severity,
+                checked_at,
+                last_error,
+                last_error_at,
+                error_count,
+            });
+        }
+        Ok(items)
     }
 
     pub fn list_cert_targets(&self) -> anyhow::Result<Vec<CertTargetDto>> {

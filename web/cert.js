@@ -246,6 +246,9 @@
   }
 
   function render(data) {
+    const domains = data.domains || [];
+    const domainByHost = {};
+    for (const d of domains) domainByHost[d.host] = d;
     const sum = $('cert-summary');
     if (sum && data.summary) {
       const s = data.summary;
@@ -270,6 +273,8 @@
     }
     box.innerHTML = items.map((item) => {
       const key = `${item.host}:${item.port}`;
+      const dom = domainByHost[item.host] || domainByHost[`${item.host}.`];
+      const domainBlock = dom ? renderDomainBlock(dom) : '';
       return `
       <div class="cert-row sev-${esc(item.severity)}${item.severity === 'critical' || item.severity === 'expired' ? ' cert-flash' : ''}">
         <div class="audit-row-main">
@@ -287,11 +292,40 @@
           </div>
           ${item.san?.length ? `<div class="audit-row-mac"><span>SAN: ${esc(item.san.slice(0, 6).join(', '))}${item.san.length > 6 ? ` 等 ${item.san.length} 项` : ''}</span></div>` : ''}
           ${item.fingerprint ? `<div class="audit-row-mac"><span class="cert-fp">SHA256 ${esc(item.fingerprint.slice(0, 47))}…</span></div>` : ''}
+          ${domainBlock}
         </div>
         <button type="button" class="btn" data-host="${esc(item.host)}" data-port="${esc(item.port)}">检查</button>
         <button type="button" class="btn" data-remove="${esc(key)}">删除</button>
       </div>`;
     }).join('');
+  }
+
+  const DOMAIN_SEVERITY_TEXT = {
+    ok: '正常', warn: '将到期', critical: '紧急', expired: '已过期',
+    error: '查询失败', not_applicable: '非域名', no_data: '注册局未提供',
+  };
+
+  function renderDomainBlock(dom) {
+    const badge = `<span class="cert-badge sev-${esc(dom.severity)}">域名 ${esc(DOMAIN_SEVERITY_TEXT[dom.severity] || dom.severity)}</span>`;
+    const days = dom.days_left !== null && dom.days_left !== undefined
+      ? `<b class="cert-days">${dom.days_left < 0 ? `已过期 ${-dom.days_left} 天` : `剩余 ${dom.days_left} 天`}</b>` : '';
+    if (dom.severity === 'not_applicable') {
+      return `<div class="domain-block"><div class="audit-row-head">${badge}<span class="audit-row-mac">IP 无注册概念，不做域名到期检查</span></div></div>`;
+    }
+    const parts = [
+      dom.expiration ? `<span>注册到期 ${esc(fmtTime(dom.expiration))}</span>` : '',
+      dom.registrar ? `<span>注册商: ${esc(dom.registrar)}</span>` : '',
+      dom.dns_provider ? `<span>DNS 服务商: <b>${esc(dom.dns_provider)}</b></span>` : '',
+      dom.nameservers?.length ? `<span>NS: ${esc(dom.nameservers.slice(0, 4).join(', '))}${dom.nameservers.length > 4 ? ` 等 ${dom.nameservers.length} 台` : ''}</span>` : '',
+      dom.statuses?.length ? `<span>状态: ${esc(dom.statuses.join(', '))}</span>` : '',
+      dom.last_error ? `<span>⚠ ${esc(dom.last_error)}（连续 ${dom.error_count} 次，成功数据保持不变）</span>` : '',
+      `<span>检查 ${esc(fmtTime(dom.checked_at))}</span>`,
+    ].filter(Boolean).join('');
+    return `
+      <div class="domain-block${dom.severity === 'critical' || dom.severity === 'expired' ? ' cert-flash' : ''}">
+        <div class="audit-row-head">${badge}${days}</div>
+        <div class="audit-row-mac">${parts}</div>
+      </div>`;
   }
 
   function fmtTime(ms) {

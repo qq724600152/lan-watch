@@ -3,10 +3,12 @@ mod arp;
 mod auth;
 mod certs;
 mod config;
+mod dns;
 mod enrich;
 mod monitor;
 mod net;
 mod oui;
+mod rdap;
 mod store;
 
 use api::AppState;

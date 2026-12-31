@@ -771,8 +771,13 @@ async fn cert_state(state: &AppState) -> ApiResult<serde_json::Value> {
         tokio::task::spawn_blocking(move || store.list_cert_status(warn, critical))
             .await
             .map_err(|err| anyhow::anyhow!("证书状态查询任务失败: {err}"))??;
+    let store2 = state.monitor.store.clone();
+    let domains = tokio::task::spawn_blocking(move || store2.list_domain_status(warn, critical))
+        .await
+        .map_err(|err| anyhow::anyhow!("域名数据查询任务失败: {err}"))??;
     Ok(json!({
         "statuses": statuses,
+        "domains": domains,
         "summary": summary,
         "thresholds": { "warn": warn, "critical": critical, "interval_secs": interval },
     }))

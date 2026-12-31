@@ -37,6 +37,12 @@
 .cert-row.sev-expired { border-color: rgba(255,92,108,.85); background: rgba(255,92,108,.1); }
 .cert-row.sev-error { border-color: rgba(140,154,180,.4); }
 .cert-fp { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; word-break: break-all; }
+/* 域名注册数据块：与证书信息区隔 */
+.domain-block {
+  margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line, #2a3752);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.domain-block .audit-row-head { display: flex; align-items: center; gap: 6px; }
 /* 紧急 / 过期：整行橙红闪烁（与绑定不符格子同节奏，一眼可辨） */
 @keyframes cert-flash {
   0%, 100% { border-color: rgba(255,107,122,.45); background: rgba(255,107,122,.05); }

@@ -116,6 +116,8 @@ notify_webhook_url = ""
 # 剩余有效期 ≤ cert_critical_days 判「紧急」（抽屉内整行橙红闪烁）；
 # ≤ cert_warn_days 判「将到期」（黄色徽标）；过期红色闪烁；其余绿色。
 # 自动复检间隔见 cert_check_interval_secs（秒，300~604800），启动后立即检查一轮。
+# 域名目标还会同步查询 ICANN RDAP 注册数据（注册到期 / 注册商 / 权威 NS），
+# 并按 NS 识别 DNS 服务商；任何一次查询失败都不会覆盖上一次成功数据。
 cert_warn_days = 30
 cert_critical_days = 7
 cert_check_interval_secs = 21600

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import ssl
 import threading
 import time
@@ -83,11 +84,64 @@ class TLSServer:
         self.httpd.server_close()
 
 
+class RdapMock:
+    """本地 RDAP mock：`GET /domain/<host>` 返回按 host 配置的 JSON。"""
+
+    def __init__(self):
+        self.responses = {}
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self._handler)
+        self.httpd.parent = self
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    class _handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            host = self.path.rsplit("/", 1)[-1].lower()
+            body = self.server.parent.responses.get(host)
+            if body is None:
+                self.send_response(404)
+                msg = b"not found"
+            else:
+                self.send_response(200)
+                msg = json.dumps(body).encode()
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+
+        def log_message(self, *_):
+            pass
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+def rdap_body(expiration_iso: str | None, ns: list[str], registrar: str = "Mock Registrar") -> dict:
+    body: dict = {"status": ["clientTransferProhibited"], "nameservers": [{"ldhName": n} for n in ns],
+                  "entities": [{"roles": ["registrar"], "vcardArray": ["vcard", [
+                      ["version", {}, "text", "4.0"], ["fn", {}, "text", registrar]]]}]}
+    if expiration_iso:
+        body["events"] = [{"eventAction": "expiration", "eventDate": expiration_iso}]
+    return body
+
+
 def run_scenario(quick: bool = False) -> Report:
     rep = Report("cert_monitoring")
     server = Server("certs")
     client: Client | None = None
     ok_server = warn_server = crit_server = None
+    # RDAP mock 与 env 注入必须在 server.start() 之前：子进程继承启动时的环境快照
+    rdap = RdapMock()
+    os.environ["LANWATCH_RDAP_BASE"] = f"http://127.0.0.1:{rdap.port}/domain/"
+    future_iso = (datetime.datetime.now(datetime.timezone.utc)
+                  + datetime.timedelta(days=400)).isoformat().replace("+00:00", "Z")
+    past_iso = (datetime.datetime.now(datetime.timezone.utc)
+                - datetime.timedelta(days=10)).isoformat().replace("+00:00", "Z")
+    rdap.responses = {
+        "good.local": rdap_body(future_iso, ["NS1.CLOUDFLARE.COM.", "ns2.cloudflare.com"]),
+        "expired.local": rdap_body(past_iso, ["ns1.gdns.example"]),
+        "bad.local": rdap_body(None, []),
+    }
     try:
         server.start()
         client = Client(server.url)
@@ -204,13 +258,107 @@ def run_scenario(quick: bool = False) -> Report:
                       and any("sev-error" in c for c in badge_colors),
                       "ok/warn/critical/error 四色", str(badge_colors))
             rep.check("紧急/过期行闪烁", flash >= 1, ">=1", flash)
-            rep.check("UI 零控制台错误", not console_errors, "0", console_errors[:3])
+
+            # ---- 域名注册数据（RDAP 到期 + DNS 服务商）----
+            domain_targets = ["good.local", "expired.local", "bad.local", f"127.0.0.1:{ok_server.port}"]
+            client.req("PUT", "/api/certs", {"targets": domain_targets})
+
+            def domains():
+                return client.json("GET", "/api/certs")["domains"]
+
+            deadline = time.time() + 30
+            dmap = {}
+            need = {"ok", "expired", "error", "not_applicable"}
+            while time.time() < deadline:
+                dmap = {d["host"]: d for d in domains()}
+                if {d["severity"] for d in dmap.values()} >= need:
+                    break
+                time.sleep(0.5)
+            rep.check("域名四态全部产出", len(dmap) == 4 and
+                      {d["severity"] for d in dmap.values()} >= need,
+                      "ok/expired/error/not_applicable", str({k: d["severity"] for k, d in dmap.items()}))
+            good = dmap["good.local"]
+            rep.check("域名到期与天数", good["severity"] == "ok" and good["days_left"] >= 399
+                      and good["registrar"] == "Mock Registrar",
+                      "ok 且 ≥399 天", f'{good["severity"]}, {good["days_left"]}天')
+            rep.check("DNS 服务商识别（Cloudflare）",
+                      good["dns_provider"] == "Cloudflare"
+                      and "ns1.cloudflare.com" in good["nameservers"],
+                      "Cloudflare + ns 列表",
+                      f'{good["dns_provider"]}, ns={good["nameservers"]}')
+            expired_d = dmap["expired.local"]
+            rep.check("域名过期分级（红）", expired_d["severity"] == "expired" and expired_d["days_left"] < 0,
+                      "expired 负天数", f'{expired_d["severity"]}, {expired_d["days_left"]}天')
+            bad_d = dmap["bad.local"]
+            rep.check("坏数据不编造", bad_d["severity"] == "error"
+                      and bad_d["expiration"] is None and "未提供到期日期" in (bad_d["last_error"] or ""),
+                      "error + 明确原因", f'{bad_d["severity"]}: {bad_d["last_error"]}')
+            ip_entry = dmap["127.0.0.1"]
+            rep.check("IP 目标不适用", ip_entry["severity"] == "not_applicable"
+                      and ip_entry["source"] == "not_applicable",
+                      "not_applicable（按 host 合成）", str(ip_entry["severity"]))
+
+            # 可靠性核心：先写入好数据，再切回坏数据 → 已有数据不被污染
+            rdap.responses["bad.local"] = rdap_body(future_iso, ["ns1.cloudflare.com"], "Real Registrar")
+            client.req("POST", "/api/certs/check", {})
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                dmap = {d["host"]: d for d in domains()}
+                if dmap["bad.local"]["severity"] == "ok":
+                    break
+                time.sleep(0.5)
+            rep.check("成功数据可靠写入", dmap["bad.local"]["severity"] == "ok"
+                      and dmap["bad.local"]["registrar"] == "Real Registrar",
+                      "bad.local → ok", dmap["bad.local"]["severity"])
+            rdap.responses["bad.local"] = rdap_body(None, [])
+            client.req("POST", "/api/certs/check", {})
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                dmap = {d["host"]: d for d in domains()}
+                if dmap["bad.local"].get("error_count", 0) >= 1:
+                    break
+                time.sleep(0.5)
+            rep.check("失败不污染已有数据", dmap["bad.local"]["severity"] == "ok"
+                      and dmap["bad.local"]["expiration"] is not None
+                      and dmap["bad.local"]["error_count"] >= 1
+                      and "未提供到期日期" in (dmap["bad.local"]["last_error"] or ""),
+                      "好数据保持 + error_count/last_error 记录",
+                      f'severity={dmap["bad.local"]["severity"]}, errors={dmap["bad.local"]["error_count"]}')
+
+            # UI：域名信息块渲染（分色徽标 + DNS 服务商）
+            page.reload()
+            if page.evaluate("!document.getElementById('auth-overlay').hidden"):
+                page.fill("#login-user", "admin")
+                page.fill("#login-pass", "StrongPass123!")
+                page.click("#login-form button[type=submit]")
+                page.wait_for_function("document.getElementById('auth-overlay').hidden === true", timeout=10000)
+            page.click("#btn-certs")
+            page.wait_for_function("document.querySelectorAll('#cert-list .domain-block').length >= 4", timeout=15000)
+            domain_badges = page.evaluate("""
+                [...document.querySelectorAll('#cert-list .domain-block .cert-badge')].map(e => e.className + '|' + e.textContent)
+            """)
+            provider = page.evaluate("""
+                [...document.querySelectorAll('#cert-list .domain-block')].some(b => b.textContent.includes('Cloudflare'))
+            """)
+            flash_rows = page.evaluate("document.querySelectorAll('#cert-list .cert-flash').length")
+            rep.check("UI 域名分色与 DNS 服务商", len(domain_badges) >= 4
+                      and any("域名 正常" in b for b in domain_badges)
+                      and any("域名 已过期" in b for b in domain_badges)
+                      and provider, "域名徽标分色 + Cloudflare 可见", str(domain_badges[:3]))
+            rep.check("域名紧急行闪烁", flash_rows >= 1, ">=1", flash_rows)
             browser.close()
+        rep.check("UI 零控制台错误", not console_errors, "0", console_errors[:3])
+        del os.environ["LANWATCH_RDAP_BASE"]
+        rep.metric("domains", domains())
+        rep.metric("rdap_mock", rdap.responses)
         rep.metric("summary", summary)
     finally:
         for s in (ok_server, warn_server, crit_server):
             if s:
                 s.close()
+        if "rdap" in dir():
+            rdap.close()
+        os.environ.pop("LANWATCH_RDAP_BASE", None)
         if server:
             server.stop()
     return rep

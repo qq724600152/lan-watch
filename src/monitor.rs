@@ -707,7 +707,7 @@ impl Monitor {
         if targets.is_empty() {
             return Ok(());
         }
-        let results = futures::stream::iter(targets)
+        let results = futures::stream::iter(targets.clone())
             .map(|target| async move {
                 let info =
                     crate::certs::probe(&target.host, target.port, Duration::from_secs(8)).await;
@@ -733,6 +733,51 @@ impl Monitor {
             .await;
             if let Err(err) = result {
                 tracing::warn!("证书状态落库任务异常: {err}");
+            }
+        });
+        // 域名注册数据（RDAP 到期 + DNS 服务商）：与证书同轮检查；
+        // 成功才覆盖真实数据，失败仅记错误（store 层保证）。
+        let rdap_base = crate::rdap::rdap_base();
+        let store3 = self.store.clone();
+        let mut domain_hosts: Vec<String> = targets
+            .iter()
+            .filter(|t| crate::rdap::is_registrable_domain(&t.host))
+            .map(|t| t.host.trim_end_matches('.').to_lowercase())
+            .collect();
+        domain_hosts.sort();
+        domain_hosts.dedup();
+        tokio::spawn(async move {
+            let infos = futures::stream::iter(domain_hosts)
+                .map(|host| {
+                    let rdap_base = rdap_base.clone();
+                    async move {
+                        let now = crate::store::now_ms();
+                        let mut info = crate::rdap::query_domain(&host, &rdap_base, now).await;
+                        // RDAP 未返回权威 NS 时，用实时 NS 查询补充（真实生效记录）
+                        if info.ok && info.nameservers.is_empty() {
+                            let live = crate::dns::query_nameservers(&host);
+                            if !live.is_empty() {
+                                info.nameservers = live;
+                                info.dns_provider =
+                                    crate::rdap::dns_provider_for(&info.nameservers);
+                            }
+                        }
+                        (host, info)
+                    }
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
+            let result = tokio::task::spawn_blocking(move || {
+                for (host, info) in &infos {
+                    if let Err(err) = store3.upsert_domain_status(host, info) {
+                        tracing::warn!("写入域名注册数据失败: {err}");
+                    }
+                }
+            })
+            .await;
+            if let Err(err) = result {
+                tracing::warn!("域名数据落库任务异常: {err}");
             }
         });
         Ok(())
