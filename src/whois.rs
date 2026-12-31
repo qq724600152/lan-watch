@@ -137,9 +137,21 @@ pub async fn query_domain(
     .await;
     match result {
         Ok(Ok(Ok(info))) => info,
-        Ok(Ok(Err(err))) => crate::rdap::DomainInfo::failed(format!("WHOIS 查询失败: {err}")),
-        Ok(Err(err)) => crate::rdap::DomainInfo::failed(format!("WHOIS 任务异常: {err}")),
-        Err(_) => crate::rdap::DomainInfo::failed("WHOIS 查询超时（>20s）".into()),
+        Ok(Ok(Err(err))) => {
+            let mut info = crate::rdap::DomainInfo::failed(format!("WHOIS 查询失败: {err}"));
+            info.source = "whois".into();
+            info
+        }
+        Ok(Err(err)) => {
+            let mut info = crate::rdap::DomainInfo::failed(format!("WHOIS 任务异常: {err}"));
+            info.source = "whois".into();
+            info
+        }
+        Err(_) => {
+            let mut info = crate::rdap::DomainInfo::failed("WHOIS 查询超时（>20s）".into());
+            info.source = "whois".into();
+            info
+        }
     }
     .with_days_left(now_ms)
 }
@@ -254,6 +266,40 @@ mod tests {
             let info = query_domain("example.invalid", Some("127.0.0.1:1"), 0).await;
             assert!(!info.ok);
             assert!(info.error.unwrap().contains("WHOIS"));
+        });
+    }
+
+    #[test]
+    fn whois_query_parses_registry_response_end_to_end() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let _ = stream.write_all(
+                    b"Domain Name: EXAMPLE.COM\r\nRegistry Expiry Date: 2027-08-13T04:00:00Z\r\nRegistrar: Example Registrar, Inc.\r\nName Server: NS1.EXAMPLE.COM\r\n\r\n",
+                );
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let now = NaiveDateTime::parse_from_str("2026-12-31 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let info = query_domain("example.com", Some(&format!("127.0.0.1:{port}")), now).await;
+            assert!(info.ok, "whois 查询应成功: {:?}", info.error);
+            assert_eq!(info.source, "whois");
+            assert_eq!(info.days_left, Some(225));
+            assert_eq!(info.registrar.as_deref(), Some("Example Registrar Inc."));
+            assert_eq!(info.nameservers, vec!["ns1.example.com"]);
         });
     }
 }

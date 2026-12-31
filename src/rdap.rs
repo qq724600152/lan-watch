@@ -265,9 +265,9 @@ fn builtin_rdap_base(tld: &str) -> Option<String> {
 }
 
 /// IANA RDAP 引导数据缓存：tld → 注册局 RDAP base，24 小时刷新。
+type BootstrapCache = RwLock<Option<(std::collections::HashMap<String, String>, Instant)>>;
 fn iana_bootstrap() -> Option<std::collections::HashMap<String, String>> {
-    static CACHE: OnceLock<RwLock<Option<(std::collections::HashMap<String, String>, Instant)>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<BootstrapCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(None));
     let mut guard = cache.write().ok()?;
     if let Some((map, at)) = guard.as_ref()
@@ -335,6 +335,9 @@ fn candidate_urls(host: &str, override_base: Option<&str>) -> Vec<String> {
         urls.push(format!("{}/{host}", base.trim_end_matches('/')));
     }
     urls.push(format!("{RDAP_BASE_DEFAULT}{host}"));
+    // 去重（IANA 与内置直连可能给出相同注册局地址），保持首次出现顺序
+    let mut seen = std::collections::HashSet::new();
+    urls.retain(|url| seen.insert(url.clone()));
     urls
 }
 
