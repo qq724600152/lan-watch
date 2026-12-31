@@ -79,7 +79,7 @@ cargo build --release
 | --- | --- | --- |
 | `TRIM_APPDEST` | `lan-watch-x86_64`（前端资源编译进二进制）+ `config.toml` 默认模板 | 整体替换为新版程序 |
 | `TRIM_PKGETC` | `config.toml`（安装时从模板生成并改写 `listen` / `port` / `data_dir`；Web「参数设置」原地写回并保留注释） | 保留 |
-| `TRIM_PKGVAR` | `data/lan-watch.db`、`data/lan-watch-auth.db`、`lan-watch.log`、`lan-watch.pid` | 保留 |
+| `TRIM_PKGVAR` | `data/lan-watch.db`、`data/lan-watch-auth.db`、首装临时 `lan-watch-auth.setup.token`（建号后自动删除）、`lan-watch.log`（超 10MB 自动轮转）、`lan-watch.pid` | 保留 |
 | `TRIM_PKGTMP` | 临时目录 | 由系统管理 |
 
 `cmd/main` 显式传入 `--config "$TRIM_PKGETC/config.toml" --data-dir "$TRIM_PKGVAR/data" --port "$TRIM_SERVICE_PORT"`，运行期间不向 `TRIM_APPDEST` 写入任何数据；`start` 幂等并做 HTTP 就绪探测，`stop` 先 TERM 再 KILL 以让 SQLite WAL 正常收尾，`status` 运行返回 0 / 未运行返回 3，并用 `/proc/<pid>/cmdline` 防止陈旧 PID 误判。`config/privilege` 采用 `run-as = root`，与本机其它原生 FPK 一致，确保 Linux 下 ICMP socket 与 `arp -a` MAC 补全可用（若系统允许非特权 ICMP datagram socket，后续可改为专用包用户）。`config/resource` 为 `{}`，不申请额外共享目录。
@@ -125,8 +125,9 @@ python .\01-fnos-packaging\build_fpk.py
 | `history_retention_days` | `90` | 历史保留天数；Web 修改后立即清理 |
 | `trend_hours` | `72` | 趋势图展示时长 |
 | `arp_refresh_every` | `3` | 被动 ARP 缓存与主动 ARP 探测的刷新周期（轮），主动探测按此门控并逐帧限速 |
+| `log_level` | `info` | 日志级别 trace/debug/info/warn/error；可用环境变量 `RUST_LOG` 覆盖 |
 
-扫描目标上限为 65,536 个 IP，避免误配 `/8` 之类超大网段拖垮进程。各参数在启动时还会做范围钳制。`config.toml` 本身带有逐项注释和多网段、排除 IP、端口列表示例，Web 端保存配置只替换对应行，不会抹掉注释。
+扫描目标上限为 65,536 个 IP，避免误配 `/8` 之类超大网段拖垮进程。各参数在启动时还会做范围钳制。Web「参数设置」写回时的数组上限：`subnets` ≤ 128 个网段、`exclude_ips` ≤ 4096 个 IP、`ports` ≤ 32 个端口，单项长度 ≤ 64 字符。`config.toml` 本身带有逐项注释和多网段、排除 IP、端口列表示例，Web 端保存配置只替换对应行，不会抹掉注释。
 
 ### 阈值时间基准一览
 
@@ -167,12 +168,17 @@ python .\01-fnos-packaging\build_fpk.py
 | GET | `/api/devices/{ip}/history?limit=500` | 单 IP 状态变更历史 |
 | GET | `/api/devices/{ip}/usage?limit=200` | 单 IP 的 MAC / 使用时间区间 |
 | GET | `/api/audit` | 规划与实测差异审计（含六类差异明细与汇总） |
-| POST | `/api/labels/batch` | 批量处理差异：`adopt_mac` / `adopt_online` / `set_status` / `delete` |
-| PUT | `/api/config` | 运行时修改阈值 |
+| GET | `/api/labels` | 全部 IP 规划（含状态、备注、实测 MAC 与告警） |
+| PUT | `/api/labels` | 写入单条规划，body：`{"ip","mac?","note?","status?"}`，`status` ∈ `assigned` / `reserved` / `disabled`，省略时保留原值（新建默认 `assigned`） |
+| DELETE | `/api/labels/{ip}` | 删除该 IP 的规划与备注 |
+| POST | `/api/labels/batch` | 批量处理差异，body：`{"action","ips":[..],"status?","note?"}`，`action` ∈ `adopt_mac`（按实测 MAC 修正绑定）/ `adopt_online`（在线 IP 纳入规划）/ `set_status` / `delete`；`ips` 数量 1~1024，返回 `{"ok","affected","message"}` |
+| PUT | `/api/config` | 运行时修改阈值（body 为部分字段，仅提交的字段生效并写回 config.toml） |
 | GET | `/api/scan` | 立即触发一轮扫描 |
 | GET | `/api/occupancy?subnet=192.168.1.0/24&minutes=1440&bucket=1800` | 坐席占用点阵四象图数据与汇总（`minutes` 优先，兼容旧 `hours`，范围 5 分钟 ~ 7 天） |
 | GET | `/api/access?minutes=1440&subnet=192.168.1.0/24` | 接入类型分类（30 分钟 ~ 7 天，默认按 `access_window_minutes`，可按域网段过滤，返回窗口、阈值、按 MAC 的在线率/上线次数/短会话与判定依据） |
-| WS | `/ws` | 实时快照与事件推送（每 2 秒复核会话，过期/注销自动断开） |
+| WS | `/ws` | 实时推送 JSON 帧：`{"type":"snapshot","data":{…完整快照}}` 与 `{"type":"events","data":[状态变更事件]}`；落后时服务端补发最新快照，每 2 秒复核会话，过期/注销自动断开 |
+
+页面路由：`/` 主看板、`/wall` 波动大屏；静态资源 `/app.js`、`/wall.js`、`/labels.js`、`/audit.js` 及对应 CSS 由内置服务直接提供，无外网依赖。
 
 `snapshot.access` 与 `/api/access` 返回 `window_label`、`thresholds`、`by_mac`、`lan_count`、`wifi_count`，每条 `by_mac` 含 `kind`（`lan` / `wifi` / `unknown`）、合并后的 `online_ms`、`online_rate`、`online_events`、`short_sessions` 与带窗口口径的 `reason`。分类先判 LAN（在线率 ≥90%），再判疑似 WiFi（多次上线或多次短会话），避免频繁重启的有线设备被误标为 WiFi。
 
@@ -180,7 +186,7 @@ python .\01-fnos-packaging\build_fpk.py
 
 ## 数据
 
-监控数据写入 `data/lan-watch.db`（WAL 模式），登录认证独立存放在 `data/lan-watch-auth.db`（用户与会话；会话令牌仅存 SHA-256 哈希，密码为 Argon2id 哈希），两者互不干扰。`events` 表只保存状态变更（不是每轮探测都写），`devices` 表保存当前状态与累计指标，`ip_usage` 表保存 IP/MAC 使用时间区间（长期在线只更新最近探测时间，不重复插行）。启动即清理一次，之后按时间最多每 10 分钟按 `history_retention_days` 清理过期事件/区间/失联设备并截断 WAL，同时清理过期登录会话；Web 修改保留天数会立即清理监控数据。
+监控数据写入 `data/lan-watch.db`（WAL 模式），登录认证独立存放在 `data/lan-watch-auth.db`（用户与会话；会话令牌仅存 SHA-256 哈希，密码为 Argon2id 哈希），两者互不干扰。`events` 表只保存状态变更（不是每轮探测都写），`devices` 表保存当前状态与累计指标，`ip_usage` 表保存 IP/MAC 使用时间区间（长期在线只更新最近探测时间，不重复插行），`ip_labels` 表保存静态规划（MAC / 备注 / 规划状态 `assigned` / `reserved` / `disabled`），不参与在线判定、只做审计对照。对外监听首次启动时会在数据目录生成一次性引导令牌 `lan-watch-auth.setup.token`（Unix 权限 0600，创建管理员后立即失效并删除）。启动即清理一次，之后按时间最多每 10 分钟按 `history_retention_days` 清理过期事件/区间/失联设备并截断 WAL，同时清理过期登录会话；Web 修改保留天数会立即清理监控数据。
 
 一致性与长稳保障：所有事件与会话时间戳经单调时钟处理，系统 NTP 回拨不会颠倒事件顺序或提前过期会话，大幅前跳按真实流逝速率限幅；事件/使用区间/设备表均有硬行数上限，超限时优先淘汰已关闭区间与离线设备、不破坏在线段；进程退出、重启与网段变更都会把遗留在线会话结算到最后一次成功探测时刻，停机时间不计入在线账；复核探测成功会清零连续失败计数，避免偶发丢包误判离线。清理时会为长期在线设备补保留期边界的 online 锚点并同步清除孤儿 `ip_usage`，`VACUUM` 仅在锁空闲时机会执行，不阻塞实时读写；快照推送节流、统计由清理周期刷新，确认失败并发复核。趋势、占用图与接入分类的查询窗口均被限制在保留期内；事件窗口超上限时保留最新事件并前移窗口/重算基线，不会丢失最新状态。前端表格与 IP 网格按 key 复用 DOM、图表增量 merge 更新、同帧渲染合并与 resize 防抖，详情历史独立缓存不被快照降级覆盖。
 
