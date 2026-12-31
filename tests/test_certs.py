@@ -10,7 +10,8 @@ import threading
 import time
 import http.server
 
-from harness import Client, Report, Server
+from harness import Client, Report, Server, db_sizes
+from harness import summary as stat_summary
 
 
 def make_cert(days: int, common_name: str, serial: int) -> tuple[str, str]:
@@ -301,12 +302,13 @@ def run_scenario(quick: bool = False) -> Report:
                       "not_applicable（按 host 合成）", str(ip_entry["severity"]))
 
             # 可靠性核心：先写入好数据，再切回坏数据 → 已有数据不被污染
+            # （检查轮为后台队列且 .test 域名证书探测较慢，轮询窗口放宽到 60s/90s）
             rdap.responses["bad.local"] = rdap_body(future_iso, ["ns1.cloudflare.com"], "Real Registrar")
             client.req("POST", "/api/certs/check", {})
-            deadline = time.time() + 20
+            deadline = time.time() + 60
             while time.time() < deadline:
                 dmap = {d["host"]: d for d in domains()}
-                if dmap["bad.local"]["severity"] == "ok":
+                if dmap["bad.local"]["severity"] == "ok" and dmap["bad.local"]["registrar"] == "Real Registrar":
                     break
                 time.sleep(0.5)
             rep.check("成功数据可靠写入", dmap["bad.local"]["severity"] == "ok"
@@ -314,10 +316,11 @@ def run_scenario(quick: bool = False) -> Report:
                       "bad.local → ok", dmap["bad.local"]["severity"])
             rdap.responses["bad.local"] = rdap_body(None, [])
             client.req("POST", "/api/certs/check", {})
-            deadline = time.time() + 20
+            deadline = time.time() + 90
             while time.time() < deadline:
                 dmap = {d["host"]: d for d in domains()}
-                if dmap["bad.local"].get("error_count", 0) >= 1:
+                if (dmap["bad.local"].get("error_count", 0) >= 1
+                        and "未提供到期日期" in (dmap["bad.local"].get("last_error") or "")):
                     break
                 time.sleep(0.5)
             rep.check("失败不污染已有数据", dmap["bad.local"]["severity"] == "ok"
@@ -344,6 +347,106 @@ def run_scenario(quick: bool = False) -> Report:
             rep.check("域名紧急行闪烁", flash_rows >= 1, ">=1", flash_rows)
             rep.check("独立页面无抽屉", not page.evaluate(
                 "!!document.getElementById('cert-overlay')"), "cert-overlay 不存在", "ok")
+
+            # ---- 域名数量规模实测：256 目标（达上限）功能与 UI 正确性 ----
+            # TLD 用 .test（RFC 6761 保留，解析快速 NXDOMAIN），避免 .local 走 mDNS 慢超时
+            scale_domains = []
+            scale_expected = {}
+            kind_days = [("ok", 400), ("warn", 20), ("critical", 5), ("expired", -10), (None, None)]
+            for i in range(240):
+                name = f"scale{i}.test"
+                kind, days = kind_days[i % 5]
+                scale_expected[name] = kind
+                if days is None:
+                    rdap.responses[name] = rdap_body(None, [])
+                else:
+                    iso = (datetime.datetime.now(datetime.timezone.utc)
+                           + datetime.timedelta(days=days)).isoformat().replace("+00:00", "Z")
+                    rdap.responses[name] = rdap_body(iso, [f"ns{i % 4}.scale-ns.example"])
+                scale_domains.append(name)
+            scale_ips = [f"127.0.0.1:{50000 + i}" for i in range(16)]
+            scale_targets = scale_domains + scale_ips
+
+            r = client.req("PUT", "/api/certs", {"targets": scale_targets})
+            scale_res = r.json() if r.status_code == 200 else {}
+            rep.check("256 目标写入（达上限）", r.status_code == 200 and scale_res.get("affected") == 256,
+                      "affected=256", f'{r.status_code}: {r.text[:120]}')
+
+            r = client.req("PUT", "/api/certs", {"targets": scale_targets + scale_targets[:1]})
+            rep.check("257 目标拒绝", r.status_code == 400, "400", r.status_code)
+            r = client.req("PUT", "/api/certs", {"targets": scale_targets[:10] + scale_targets[:10]})
+            dedup = r.json() if r.status_code == 200 else {}
+            rep.check("重复目标去重", dedup.get("affected") == 10, "affected=10",
+                      str(dedup.get("affected")))
+
+            r = client.req("PUT", "/api/certs", {"targets": scale_targets})
+            scale_lat = []
+            scale_domain_rows = {}
+            deadline = time.time() + 300
+            while time.time() < deadline:
+                t0 = time.perf_counter()
+                data = client.json("GET", "/api/certs")
+                scale_lat.append((time.perf_counter() - t0) * 1000)
+                scale_domain_rows = {d["host"]: d for d in data["domains"]
+                                     if d["host"] in scale_expected}
+                all_done = (data["summary"]["total"] == 256
+                            and len(scale_domain_rows) == 240
+                            and all(d["severity"] != "no_data" for d in scale_domain_rows.values())
+                            and all(s["checked_at"] > 0 for s in data["statuses"]))
+                if all_done:
+                    break
+                time.sleep(1.0)
+            rep.check("256 目标全部建档并检查", data["summary"]["total"] == 256
+                      and len(scale_domain_rows) == 240
+                      and all(d["severity"] != "no_data" for d in scale_domain_rows.values())
+                      and all(s["checked_at"] > 0 for s in data["statuses"]),
+                      "total=256, 240 域名全部有真实数据, 证书全部有时间戳",
+                      f'total={data["summary"]["total"]}, domains={len(scale_domain_rows)}')
+            mismatches = [(name, d["severity"], exp) for name, d in scale_domain_rows.items()
+                          for exp in [scale_expected.get(name) or "error"]
+                          if d["severity"] != exp]
+            rep.check("大规模数据逐条正确", not mismatches,
+                      "240 条 severity 与 mock 一一对应", f"不一致 {len(mismatches)} 条: {mismatches[:3]}")
+            counts = {}
+            for d in scale_domain_rows.values():
+                counts[d["severity"]] = counts.get(d["severity"], 0) + 1
+            rep.check("规模分级分布正确", counts == {"ok": 48, "warn": 48, "critical": 48,
+                                                    "expired": 48, "error": 48},
+                      "每级 48 条", str(counts))
+
+            # 独立页面在 256 行规模下的渲染正确性与性能
+            t0 = time.perf_counter()
+            page.goto(server.url + "/certs", wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_function("document.querySelectorAll('#cert-list .row').length >= 256", timeout=15000)
+            render_ms = (time.perf_counter() - t0) * 1000
+            row_hosts = page.evaluate(
+                "[...document.querySelectorAll('#cert-list .row .mono')].map(e => e.textContent)")
+            first_host = row_hosts[0] if row_hosts else ""
+            last_host = row_hosts[-1] if row_hosts else ""
+            rep.check("256 行渲染完整且有序", len(row_hosts) == 256
+                      and first_host.startswith("127.0.0.1") and last_host == "scale99.test",
+                      "256 行(字典序), 首行=127.0.0.1:50000, 末行=scale99.test",
+                      f"首行={first_host}, 末行={last_host}")
+            rep.check("256 行渲染时延", render_ms <= 2000, "<=2000ms", f"{render_ms:.0f}ms")
+            page.evaluate("document.querySelector('#cert-list').scrollTop = 1e9")
+            page.wait_for_timeout(200)
+            bottom_ok = page.evaluate(
+                "(() => { const l = document.getElementById('cert-list');"
+                "return l.scrollTop + l.clientHeight >= l.scrollHeight - 40; })()")
+            rep.check("长列表可滚动到底", bottom_ok, "可滚至末行", f"bottom_ok={bottom_ok}")
+            page.click('#cert-filters button[data-filter="domain-problem"]')
+            page.wait_for_timeout(300)
+            filtered = page.locator("#cert-list .row").count()
+            rep.check("域名问题筛选（144 行）", filtered == 144, "144", filtered)
+            page.click('#cert-filters button[data-filter="all"]')
+            page.wait_for_timeout(300)
+            rep.check("筛选恢复全部", page.locator("#cert-list .row").count() == 256,
+                      "256", page.locator("#cert-list .row").count())
+            api_stat = stat_summary([v for v in scale_lat])
+            rep.check("规模下 API 读取 P95", api_stat["p95"] <= 500, "<=500ms",
+                      f'{api_stat["p95"]}ms', api_stat)
+            rep.check("规模下零控制台错误", not console_errors, "0", console_errors[:3])
+            rep.metric("scale_db_bytes", db_sizes(server.data_dir))
             browser.close()
         rep.check("UI 零控制台错误", not console_errors, "0", console_errors[:3])
         del os.environ["LANWATCH_RDAP_BASE"]
