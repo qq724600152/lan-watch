@@ -156,31 +156,80 @@ pub async fn query_domain(
     .with_days_left(now_ms)
 }
 
+/// 常见 TLD 的注册局 WHOIS 直连端点：中国等网络环境下 iana.org 常被墙，
+/// 直连注册局 whois（verisign/cnnic 等）通常可达，是 RDAP 全失败时的关键兜底。
+fn tld_direct_whois(host: &str) -> Option<String> {
+    let tld = host.rsplit('.').next()?.to_lowercase();
+    Some(
+        match tld.as_str() {
+            "com" | "net" => "whois.verisign-grs.com:43",
+            "cn" => "whois.cnnic.cn:43",
+            "org" => "whois.publicinterestregistry.net:43",
+            "io" | "dev" | "app" | "fm" | "ai" | "cc" | "tv" => "whois.nic.google.com:43",
+            "xyz" => "whois.nic.xyz:43",
+            _ => return None,
+        }
+        .to_string(),
+    )
+}
+
 fn query_blocking(
     host: &str,
     endpoint_override: Option<&str>,
 ) -> anyhow::Result<crate::rdap::DomainInfo> {
-    let primary = endpoint_override.unwrap_or("whois.iana.org:43");
-    let registry_text = query_server(primary, host)?;
-    // iana 引荐到注册局 whois（verisign 等通常直接给权威数据）
-    let referral = field_value(&registry_text, &["whois:"]);
-    let combined = match referral {
-        Some(server) if server.contains('.') => {
-            let server = if server.contains(':') {
-                server
-            } else {
-                format!("{server}:43")
-            };
-            match query_server(&server, host) {
-                Ok(text) => format!("{registry_text}\n{text}"),
-                Err(err) => {
-                    tracing::debug!("引荐 WHOIS {server} 查询失败，使用注册局数据: {err}");
-                    registry_text
+    let primary = endpoint_override.unwrap_or("whois.iana.org:43").to_string();
+    // 查询队列：iana 引荐引导 → 引荐注册局 → 注册局 WHOIS 直连兜底
+    //（中国等网络环境 iana.org 常不可达，直连 verisign/cnnic 通常可达）
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    queue.push_back(primary.clone());
+    if let Some(direct) = tld_direct_whois(host) {
+        queue.push_back(direct);
+    }
+    let mut queried: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    while let Some(server) = queue.pop_front() {
+        if !queried.insert(server.clone()) {
+            continue;
+        }
+        match query_server(&server, host) {
+            Ok(text) => {
+                texts.push(text.clone());
+                // iana 引荐到注册局 whois；引荐服务器插队到直连兜底之前（权威性更高）
+                if server == primary
+                    && let Some(referral) = field_value(&text, &["whois:"])
+                {
+                    let referral_server = if referral.contains(':') {
+                        referral
+                    } else {
+                        format!("{referral}:43")
+                    };
+                    queue.push_front(referral_server);
+                }
+                // 拿到可解析的到期日期即提前收尾，减少不必要的查询
+                if let Some(value) = field_value(
+                    &text,
+                    &[
+                        "registry expiry date:",
+                        "registrar registration expiration date:",
+                        "expiration date:",
+                        "expiry date:",
+                        "expiration time:",
+                        "paid-till:",
+                        "expires:",
+                    ],
+                ) && parse_expiry_date(&value).is_some()
+                {
+                    break;
                 }
             }
+            Err(err) => failures.push(format!("{server}: {err}")),
         }
-        _ => registry_text,
-    };
+    }
+    if texts.is_empty() {
+        anyhow::bail!("全部 WHOIS 服务器不可达: {}", failures.join("；"));
+    }
+    let combined = texts.join("\n");
     let expiration = field_value(
         &combined,
         &[
@@ -254,6 +303,20 @@ mod tests {
             Some("Example Registrar Inc.")
         );
         assert_eq!(collect_nameservers(text), vec!["ns1.example.com"]);
+    }
+
+    #[test]
+    fn tld_direct_whois_covers_common_tlds() {
+        assert_eq!(
+            tld_direct_whois("www.baidu.com").as_deref(),
+            Some("whois.verisign-grs.com:43")
+        );
+        assert_eq!(
+            tld_direct_whois("example.cn").as_deref(),
+            Some("whois.cnnic.cn:43")
+        );
+        assert_eq!(tld_direct_whois("example.invalid"), None);
+        assert_eq!(tld_direct_whois("localhost"), None);
     }
 
     #[test]

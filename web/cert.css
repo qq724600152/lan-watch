@@ -60,3 +60,15 @@ html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); f
 @media (max-width: 720px) {
   .kv span { min-width: 110px; }
 }
+
+/* 顶部悬浮 Toast：长列表下检查结果即时可见 */
+#cert-toast {
+  position: fixed; top: 18px; left: 50%; transform: translate(-50%, -90px);
+  background: #102a24; border: 1px solid rgba(47,224,166,.55); color: #dffaf0;
+  border-radius: 10px; padding: 11px 20px; font-size: 13px; z-index: 500;
+  opacity: 0; transition: opacity .25s, transform .25s; pointer-events: none;
+  max-width: 80vw; box-shadow: 0 12px 32px rgba(0,0,0,.55);
+}
+#cert-toast.show { opacity: 1; transform: translate(-50%, 0); }
+#cert-toast.error { background: #2a1014; border-color: rgba(255,107,122,.6); color: #ffd6db; }
+.row.just-checked { outline: 2px solid #40c9ff; outline-offset: 2px; }

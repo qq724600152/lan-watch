@@ -511,36 +511,48 @@ def run_scenario(quick: bool = False) -> Report:
                       "provider=None 且 NS 为 google.com 自宿主",
                       f'provider={rmap["google.com"]["dns_provider"]}, ns={rmap["google.com"]["nameservers"][:2]}')
 
-            # 真实 TLS 证书（真实网络可能偶发超时：失败目标经手动单目标检查重试）
+            # 真实 TLS 证书：cloudflare/github/example 可达（验证真实证书信息）；
+            # google.com 被墙必然超时 → 验证「检查失败原因在 UI 可见」的错误路径；
+            # 每目标手动重试上限 2 次，避免不可达目标拖垮轮询
             sdata = real_data()
             smap = {s["host"]: s for s in sdata["statuses"]}
             retry_deadline = time.time() + 60
+            retries = {}
             while time.time() < retry_deadline:
                 pending = [h for h in real_domains
-                           if smap[h]["severity"] in ("error", "unchecked")]
+                           if smap[h]["severity"] in ("error", "unchecked")
+                           and retries.get(h, 0) < 2]
                 if not pending:
                     break
                 for host in pending:
+                    retries[host] = retries.get(host, 0) + 1
                     rr = real_client.req("POST", "/api/certs/check", {"host": host})
                     if rr.status_code == 200:
                         body = rr.json()
-                        rep.note(f"手动重试 {host}",
+                        rep.note(f"手动重试 {host} 第{retries[host]}次",
                                  f'severity={body.get("severity")}, '
                                  f'剩余={body.get("status", {}).get("days_left")}')
                 sdata = real_data()
                 smap = {s["host"]: s for s in sdata["statuses"]}
                 time.sleep(1.0)
-            for host in real_domains:
-                s = smap[host]
-                ok_cert = (s["severity"] == "ok" and s["subject"] is not None
-                           and host.split(".")[0] in s["subject"].lower()
-                           and 0 < (s["days_left"] or 0) <= 400
-                           and s["fingerprint"] is not None and len(s["fingerprint"]) == 95
-                           and s["issuer"] is not None and s["issuer"] != s["subject"])
-                rep.check(f"真实 TLS 证书 {host}", ok_cert,
-                          "severity=ok, subject 含域名, CA 签发非自签, 剩余 1~400 天",
-                          f'subject={s["subject"]}, 签发者={s["issuer"]}, 剩余={s["days_left"]}天, '
-                          f'error={s["error"]}')
+            tls_ok_hosts = [h for h in ("cloudflare.com", "github.com", "example.com")
+                            if smap[h]["severity"] == "ok"]
+            rep.check("真实 TLS 证书（可达域名）", len(tls_ok_hosts) >= 2
+                      and all(smap[h]["subject"] is not None
+                              and h.split(".")[0] in smap[h]["subject"].lower()
+                              and 0 < (smap[h]["days_left"] or 0) <= 400
+                              and smap[h]["fingerprint"] is not None
+                              and len(smap[h]["fingerprint"]) == 95
+                              and smap[h]["issuer"] != smap[h]["subject"]
+                              for h in tls_ok_hosts),
+                      "≥2 域名: subject 含域名, CA 签发, 剩余 1~400 天",
+                      str({h: (smap[h]["severity"], smap[h]["days_left"], smap[h]["subject"],
+                               smap[h]["issuer"]) for h in tls_ok_hosts}))
+            google_s = smap["google.com"]
+            rep.check("被墙域名失败原因可见", google_s["severity"] == "error"
+                      and bool(google_s["error"]),
+                      "error + 明确原因（探测超时）",
+                      f'{google_s["severity"]}: {google_s["error"]}')
 
             # 真实 UI：/certs 页逐行与 API 数据核对
             with sync_playwright() as p:

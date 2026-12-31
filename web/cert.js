@@ -17,9 +17,28 @@
 
   const $ = (id) => document.getElementById(id);
 
+  let toastTimer = null;
   function notify(message, isError = false) {
     const msg = $('cert-msg');
     if (msg) { msg.textContent = message; msg.style.color = isError ? 'var(--red)' : 'var(--green)'; }
+    // 顶部悬浮 Toast：长列表下页面底部的消息不可见，检查结果必须即时直观可见
+    const el = $('cert-toast');
+    if (el) {
+      el.textContent = message;
+      el.className = 'cert-toast show' + (isError ? ' error' : '');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 4500);
+    }
+  }
+
+  // 检查完成后把被检查的行滚动到视口中央并高亮，配合顶部 Toast 直观呈现结果
+  function flashRow(key) {
+    const row = [...document.querySelectorAll('#cert-list .row')]
+      .find((r) => r.dataset.key === key);
+    if (!row) return;
+    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    row.classList.add('just-checked');
+    setTimeout(() => row.classList.remove('just-checked'), 2500);
   }
 
   function fmtTime(ms) {
@@ -94,7 +113,7 @@
         `<div class="kv"><span>域名数据检查时间</span><b>${esc(fmtTime(dom.checked_at))}</b></div>`,
       ].filter(Boolean).join('') : (dom ? '<div class="kv"><span>域名注册数据</span><b>IP 无注册概念，不适用</b></div>' : '');
       return `
-      <article class="row sev-${esc(item.severity)}${flash ? ' flash' : ''}">
+      <article class="row sev-${esc(item.severity)}${flash ? ' flash' : ''}" data-key="${esc(item.host)}:${esc(item.port)}">
         <div class="row-head">
           <b class="mono">${esc(item.host)}${item.port !== 443 ? `:${item.port}` : ''}</b>
           ${badge(item.severity, '证书 · ')}
@@ -250,8 +269,10 @@
           const result = await res.json();
           if (!res.ok) throw new Error(result.error || '检查失败');
           const s = result.status || {};
-          notify(`${check.dataset.host} 已更新：${s.severity === 'error' ? (s.error || '失败') : `剩余 ${s.days_left} 天`}`);
+          const key = `${check.dataset.host}:${check.dataset.port}`;
+          notify(`${key} 已更新：${s.severity === 'error' ? (s.error || '失败') : `剩余 ${s.days_left} 天`}`, s.severity === 'error');
           await load();
+          flashRow(key);
         } catch (err) { notify(err.message, true); }
         finally { check.textContent = '检查'; check.disabled = false; }
         return;
@@ -277,6 +298,12 @@
 
   async function init() {
     bind();
+    // 顶部悬浮 Toast：长列表下底部消息不可见，检查结果必须即时直观可见
+    const toast = document.createElement('div');
+    toast.id = 'cert-toast';
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
+    document.body.appendChild(toast);
     try {
       const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
       const status = await res.json();
