@@ -1,4 +1,4 @@
-# LAN Watch
+﻿# LAN Watch
 
 基于 Rust 的局域网 IP 在线状态统计工具。自动发现网段、并发探测设备在线状态，并把在线分布、累计在线时长、状态变化趋势通过内置 Web 图表展示。单进程持续运行，数据落地 SQLite。
 
@@ -63,11 +63,11 @@ cargo build --release
 
 ## 飞牛 NAS（fnOS）FPK 安装包
 
-成品：`01-fnos-packaging/fpk/lan-watch-0.2.2-x86_64.fpk`（由官方 `fnpack 1.0.4` 打包，原生运行非 Docker）。
+成品：`01-fnos-packaging/fpk/lan-watch-0.2.3-x86_64.fpk`（由官方 `fnpack 1.0.4` 打包，原生运行非 Docker）。
 
 **安装与入口**
 
-- 飞牛应用中心 →「手动安装」选择 `.fpk`，或在 NAS 上执行 `appcenter-cli install-fpk lan-watch-0.2.2-x86_64.fpk`。
+- 飞牛应用中心 →「手动安装」选择 `.fpk`，或在 NAS 上执行 `appcenter-cli install-fpk lan-watch-0.2.3-x86_64.fpk`。
 - 桌面入口「LAN Watch 局域网在线监控」仅管理员可见（`allUsers = false`），以 `type=url` + 端口 `8787` 打开 `http://<NAS的IP>:8787`；图标为 64×64 / 256×256 PNG，入口图标随 NAS 的 HTTP/HTTPS 自适应。
 - 服务默认监听 `0.0.0.0:8787` 以便从 NAS 局域网访问；首次打开 Web 会引导创建管理员账号和密码（不清除既有监控数据），并需要一次性引导令牌（见应用日志 `lan-watch.log` 中的「首次安装引导令牌」或数据目录 `lan-watch-auth.setup.token`），之后新登录需验证，请设置强密码并在必要时用 NAS 防火墙限制来源 IP。如需本机独占，把配置目录的 `config.toml` 中 `listen` 改为 `127.0.0.1` 后重启。数据目录与 `config.toml` 权限被收紧为 `0700` / `0600`，日志超过 10MB 自动轮转。
 - 登录后在右上角「参数设置」填写要监控的 CIDR 网段，默认不扫描 NAS 网卡上的全部 IP。
