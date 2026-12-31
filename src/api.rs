@@ -151,6 +151,7 @@ pub fn router(state: AppState) -> Router {
         .route("/labels.css", get(labels_css))
         .route("/audit.js", get(audit_js))
         .route("/audit.css", get(audit_css))
+        .route("/certs", get(cert_page))
         .route("/cert.js", get(cert_js))
         .route("/cert.css", get(cert_css))
         .merge(guarded)
@@ -350,6 +351,10 @@ async fn labels_js() -> Response {
 
 async fn audit_js() -> Response {
     js(include_str!("../web/audit.js"))
+}
+
+async fn cert_page() -> Response {
+    html(include_str!("../web/certs.html"))
 }
 
 async fn cert_js() -> Response {

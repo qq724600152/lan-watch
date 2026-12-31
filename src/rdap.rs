@@ -10,6 +10,8 @@
 
 use chrono::DateTime;
 use serde_json::Value;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 pub const RDAP_BASE_DEFAULT: &str = "https://rdap.org/domain/";
 
@@ -37,7 +39,7 @@ pub struct DomainInfo {
 }
 
 impl DomainInfo {
-    fn failed(message: String) -> Self {
+    pub(crate) fn failed(message: String) -> Self {
         Self {
             ok: false,
             error: Some(message),
@@ -49,6 +51,14 @@ impl DomainInfo {
             nameservers: Vec::new(),
             dns_provider: None,
         }
+    }
+
+    /// 依据到期时间补齐剩余天数（供 WHOIS 等后置解析的数据源复用）。
+    pub(crate) fn with_days_left(mut self, now_ms: i64) -> Self {
+        if let Some(expiration) = self.expiration {
+            self.days_left = Some((expiration - now_ms) / 86_400_000);
+        }
+        self
     }
 }
 
@@ -157,8 +167,9 @@ pub fn parse_rdap(body: &str, now_ms: i64) -> DomainInfo {
     info
 }
 
-/// 对域名执行一次 RDAP 查询（HTTPS，30s 总超时，响应体 ≤1 MiB）。
-/// `rdap_base` 可用环境变量 `LANWATCH_RDAP_BASE` 覆盖（默认 `https://rdap.org/domain/`）。
+/// 对域名执行一次查询：RDAP 多端点链（HTTPS）→ WHOIS 兜底（TCP 43）。
+/// 任一数据源成功即返回；全部失败时聚合各端点原因。
+/// `rdap_base` 可用环境变量 `LANWATCH_RDAP_BASE` 覆盖（仅测试注入，单端点模式）。
 pub async fn query_domain(host: &str, rdap_base: &str, now_ms: i64) -> DomainInfo {
     if !is_registrable_domain(host) {
         let mut info = DomainInfo::failed("非域名目标（IP 无注册概念）".into());
@@ -168,19 +179,48 @@ pub async fn query_domain(host: &str, rdap_base: &str, now_ms: i64) -> DomainInf
         return info;
     }
     let host = host.trim_end_matches('.').to_lowercase();
-    let base = rdap_base.trim_end_matches('/');
-    let url = format!("{base}/{host}");
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        tokio::task::spawn_blocking(move || query_blocking(&url)),
-    )
-    .await;
-    match result {
-        Ok(Ok(Ok(body))) => parse_rdap(&body, now_ms),
-        Ok(Ok(Err(err))) => DomainInfo::failed(format!("RDAP 查询失败: {err}")),
-        Ok(Err(err)) => DomainInfo::failed(format!("RDAP 任务异常: {err}")),
-        Err(_) => DomainInfo::failed("RDAP 查询超时（>30s）".into()),
+    let override_base =
+        if rdap_base.trim_end_matches('/') != RDAP_BASE_DEFAULT.trim_end_matches('/') {
+            Some(rdap_base.to_string())
+        } else {
+            None
+        };
+    let urls = candidate_urls(&host, override_base.as_deref());
+    let mut failures: Vec<String> = Vec::new();
+    for url in &urls {
+        let fetch_url = url.clone();
+        let result = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio::task::spawn_blocking(move || query_blocking(&fetch_url)),
+        )
+        .await;
+        let outcome: Result<DomainInfo, String> = match result {
+            Ok(Ok(Ok(body))) => {
+                let info = parse_rdap(&body, now_ms);
+                if info.ok {
+                    return info;
+                }
+                Err(format!("{}: {}", url, info.error.unwrap_or_default()))
+            }
+            Ok(Ok(Err(err))) => Err(format!("{url}: {err}")),
+            Ok(Err(err)) => Err(format!("{url}: 任务异常 {err}")),
+            Err(_) => Err(format!("{url}: 超时 >15s")),
+        };
+        if let Err(reason) = outcome {
+            failures.push(reason);
+        }
     }
+    // RDAP 全部失败 → WHOIS（TCP 43）兜底
+    let whois_info = crate::whois::query_domain(&host, whois_endpoint().as_deref(), now_ms).await;
+    if whois_info.ok {
+        return whois_info;
+    }
+    failures.push(format!("WHOIS: {}", whois_info.error.unwrap_or_default()));
+    DomainInfo::failed(format!(
+        "全部数据源失败（共 {} 个）: {}",
+        failures.len(),
+        failures.join("；")
+    ))
 }
 
 fn query_blocking(url: &str) -> anyhow::Result<String> {
@@ -198,6 +238,104 @@ fn query_blocking(url: &str) -> anyhow::Result<String> {
 /// RDAP base（环境变量覆盖仅用于测试注入）。
 pub fn rdap_base() -> String {
     std::env::var("LANWATCH_RDAP_BASE").unwrap_or_else(|_| RDAP_BASE_DEFAULT.into())
+}
+
+/// WHOIS 兜底端点（环境变量覆盖仅用于测试注入）。
+pub fn whois_endpoint() -> Option<String> {
+    std::env::var("LANWATCH_WHOIS_ENDPOINT").ok()
+}
+
+/// 常见 TLD 的注册局 RDAP 直连地址（IANA 引导不可达时的兜底）。
+fn builtin_rdap_base(tld: &str) -> Option<String> {
+    let base = match tld {
+        "com" | "net" => "https://rdap.verisign.com",
+        "org" => "https://rdap.publicinterestregistry.org/rdap",
+        "cn" => "https://rdap.cnnic.cn",
+        "info" | "io" | "dev" | "app" | "fm" | "ai" | "cc" | "tv" => {
+            "https://rdap.identitydigital.services/rdap"
+        }
+        "xyz" => "https://xyz.xyz/api/rdap",
+        _ => return None,
+    };
+    Some(match tld {
+        "com" => format!("{base}/com/v1/domain/"),
+        "net" => format!("{base}/net/v1/domain/"),
+        _ => format!("{base}/domain/"),
+    })
+}
+
+/// IANA RDAP 引导数据缓存：tld → 注册局 RDAP base，24 小时刷新。
+fn iana_bootstrap() -> Option<std::collections::HashMap<String, String>> {
+    static CACHE: OnceLock<RwLock<Option<(std::collections::HashMap<String, String>, Instant)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(None));
+    let mut guard = cache.write().ok()?;
+    if let Some((map, at)) = guard.as_ref()
+        && at.elapsed() < Duration::from_secs(24 * 3600)
+    {
+        return Some(map.clone());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .user_agent("lan-watch/1.0")
+        .build();
+    let result = (|| -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let mut reader = std::io::Read::take(
+            agent
+                .get("https://data.iana.org/rdap/dns.json")
+                .call()?
+                .into_reader(),
+            2 * 1024 * 1024,
+        );
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut body)?;
+        let json: Value = serde_json::from_str(&body)?;
+        let mut map = std::collections::HashMap::new();
+        if let Some(services) = json.get("services").and_then(Value::as_array) {
+            for service in services {
+                let Some(tlds) = service.get(0).and_then(Value::as_array) else {
+                    continue;
+                };
+                let Some(urls) = service.get(1).and_then(Value::as_array) else {
+                    continue;
+                };
+                let Some(url) = urls.first().and_then(Value::as_str) else {
+                    continue;
+                };
+                for tld in tlds.iter().filter_map(Value::as_str) {
+                    map.entry(tld.to_lowercase())
+                        .or_insert_with(|| url.to_string());
+                }
+            }
+        }
+        Ok(map)
+    })();
+    match result {
+        Ok(map) if !map.is_empty() => {
+            *guard = Some((map.clone(), Instant::now()));
+            Some(map)
+        }
+        _ => None,
+    }
+}
+
+/// 单个域名的 RDAP 候选端点列表（按优先级）：
+/// 环境变量覆写 → IANA 引导的注册局直连 → 内置常见 TLD 直连 → rdap.org 引导。
+fn candidate_urls(host: &str, override_base: Option<&str>) -> Vec<String> {
+    if let Some(base) = override_base {
+        return vec![format!("{}/{host}", base.trim_end_matches('/'))];
+    }
+    let host = host.trim_end_matches('.').to_lowercase();
+    let tld = host.rsplit('.').next().unwrap_or("").to_string();
+    let mut urls = Vec::new();
+    if let Some(base) = iana_bootstrap().and_then(|map| map.get(&tld).cloned()) {
+        urls.push(format!("{}/{host}", base.trim_end_matches('/')));
+    }
+    if let Some(base) = builtin_rdap_base(&tld) {
+        urls.push(format!("{}/{host}", base.trim_end_matches('/')));
+    }
+    urls.push(format!("{RDAP_BASE_DEFAULT}{host}"));
+    urls
 }
 
 /// 按权威 NS 主机名后缀识别 DNS 服务商；未收录的后缀返回 None（不猜测）。

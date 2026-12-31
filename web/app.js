@@ -1600,11 +1600,6 @@
         refreshAuditBadge();
       });
     }
-    if (window.CertUI) {
-      window.CertUI.init(() => {
-        refreshCertBadge(true);
-      });
-    }
     document.querySelectorAll('[data-close]').forEach((button) => {
       button.addEventListener('click', () => closeOverlay(button.dataset.close));
     });
@@ -1618,7 +1613,7 @@
       // labels/audit 自带同构陷阱（供 /wall 使用）：已处理过的 Tab 不再重复跳动焦点。
       if (event.key === 'Tab') {
         if (event.defaultPrevented) return;
-        const overlay = ['cert-overlay', 'audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay']
+        const overlay = ['audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay']
           .map((id) => $(id)).find((o) => o && !o.hidden)
           || (!$('auth-overlay').hidden ? $('auth-overlay') : null);
         if (overlay) {
@@ -1644,19 +1639,17 @@
       }
       if (event.key !== 'Escape' || authRequired || event.defaultPrevented) return;
       // 只关闭最上层可见弹窗，不误伤正在编辑的配置抽屉或登录覆盖层。
-      const topmost = ['cert-overlay', 'audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay'].find((id) => {
+      const topmost = ['audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay'].find((id) => {
         const el = $(id);
         return el && !el.hidden;
       });
-      if (topmost === 'cert-overlay' && window.CertUI) window.CertUI.close();
-      else if (topmost === 'audit-overlay' && window.AuditUI) window.AuditUI.close();
+      if (topmost === 'audit-overlay' && window.AuditUI) window.AuditUI.close();
       else if (topmost === 'labels-overlay' && window.LabelsUI) window.LabelsUI.close();
       else if (topmost) closeOverlay(topmost);
     });
   }
 
   function closeOverlay(id) {
-    if (id === 'cert-overlay' && window.CertUI) return window.CertUI.close();
     if (id === 'audit-overlay' && window.AuditUI) return window.AuditUI.close();
     if (id === 'labels-overlay' && window.LabelsUI) return window.LabelsUI.close();
     const overlay = $(id);
@@ -1690,7 +1683,6 @@
     setConfigDirty(false);
     if (window.LabelsUI) window.LabelsUI.close(true);
     if (window.AuditUI) window.AuditUI.close(true);
-    if (window.CertUI) window.CertUI.close();
     for (const id of ['config-overlay', 'detail-overlay']) {
       const el = $(id);
       if (el) el.hidden = true;

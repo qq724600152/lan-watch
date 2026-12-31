@@ -10,6 +10,7 @@ mod net;
 mod oui;
 mod rdap;
 mod store;
+mod whois;
 
 use api::AppState;
 use auth::Auth;

@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import socket
 import ssl
 import threading
 import time
@@ -224,7 +225,7 @@ def run_scenario(quick: bool = False) -> Report:
                 break
             time.sleep(0.5)
 
-        # 真实浏览器 UI：抽屉渲染、徽标分色与紧急行闪烁
+        # 真实浏览器 UI：主页徽标 + 独立证书页列表化渲染
         from playwright.sync_api import sync_playwright
         console_errors = []
         with sync_playwright() as p:
@@ -241,17 +242,18 @@ def run_scenario(quick: bool = False) -> Report:
             page.wait_for_timeout(800)
             badge = page.evaluate("document.getElementById('btn-certs')?.textContent")
             rep.check("顶栏证书徽标告警", "⚠" in (badge or ""), "含 ⚠ 与数量", badge)
+
+            # ---- 独立证书监测页 ----
             t0 = time.perf_counter()
-            page.click("#btn-certs")
-            page.wait_for_function("document.getElementById('cert-overlay').hidden === false", timeout=5000)
-            page.wait_for_function("document.querySelectorAll('#cert-list .cert-row').length >= 4", timeout=8000)
+            page.goto(server.url + "/certs", wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_function("document.querySelectorAll('#cert-list .row').length >= 4", timeout=10000)
             open_ms = (time.perf_counter() - t0) * 1000
             badge_colors = page.evaluate("""
-                [...document.querySelectorAll('#cert-list .cert-badge')].map(e => e.className)
+                [...document.querySelectorAll('#cert-list .badge')].map(e => e.className)
             """)
-            flash = page.evaluate("document.querySelectorAll('#cert-list .cert-row.cert-flash').length")
-            rep.check("证书抽屉打开", open_ms <= 1500, "<=1500ms",
-                      f"{open_ms:.0f}ms, rows={page.locator('#cert-list .cert-row').count()}")
+            flash = page.evaluate("document.querySelectorAll('#cert-list .row.flash').length")
+            rep.check("证书监测页打开", open_ms <= 1500, "<=1500ms",
+                      f"{open_ms:.0f}ms, rows={page.locator('#cert-list .row').count()}")
             rep.check("分色徽标渲染", any("sev-ok" in c for c in badge_colors)
                       and any("sev-warn" in c for c in badge_colors)
                       and any("sev-critical" in c for c in badge_colors)
@@ -325,27 +327,23 @@ def run_scenario(quick: bool = False) -> Report:
                       "好数据保持 + error_count/last_error 记录",
                       f'severity={dmap["bad.local"]["severity"]}, errors={dmap["bad.local"]["error_count"]}')
 
-            # UI：域名信息块渲染（分色徽标 + DNS 服务商）
-            page.reload()
-            if page.evaluate("!document.getElementById('auth-overlay').hidden"):
-                page.fill("#login-user", "admin")
-                page.fill("#login-pass", "StrongPass123!")
-                page.click("#login-form button[type=submit]")
-                page.wait_for_function("document.getElementById('auth-overlay').hidden === true", timeout=10000)
-            page.click("#btn-certs")
-            page.wait_for_function("document.querySelectorAll('#cert-list .domain-block').length >= 4", timeout=15000)
+            # UI：独立证书监测页（列表化显示，不再弹抽屉）
+            page.goto(server.url + "/certs", wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_function("document.querySelectorAll('#cert-list .row').length >= 4", timeout=15000)
             domain_badges = page.evaluate("""
-                [...document.querySelectorAll('#cert-list .domain-block .cert-badge')].map(e => e.className + '|' + e.textContent)
+                [...document.querySelectorAll('#cert-list .badge')].map(e => e.className + '|' + e.textContent)
             """)
             provider = page.evaluate("""
-                [...document.querySelectorAll('#cert-list .domain-block')].some(b => b.textContent.includes('Cloudflare'))
+                [...document.querySelectorAll('#cert-list .kv')].some(k => k.textContent.includes('Cloudflare'))
             """)
-            flash_rows = page.evaluate("document.querySelectorAll('#cert-list .cert-flash').length")
+            flash_rows = page.evaluate("document.querySelectorAll('#cert-list .row.flash').length")
             rep.check("UI 域名分色与 DNS 服务商", len(domain_badges) >= 4
-                      and any("域名 正常" in b for b in domain_badges)
-                      and any("域名 已过期" in b for b in domain_badges)
-                      and provider, "域名徽标分色 + Cloudflare 可见", str(domain_badges[:3]))
+                      and any("域名 · 正常" in b for b in domain_badges)
+                      and any("域名 · 已过期" in b for b in domain_badges)
+                      and provider, "域名徽标分色 + Cloudflare 可见", str(domain_badges[:4]))
             rep.check("域名紧急行闪烁", flash_rows >= 1, ">=1", flash_rows)
+            rep.check("独立页面无抽屉", not page.evaluate(
+                "!!document.getElementById('cert-overlay')"), "cert-overlay 不存在", "ok")
             browser.close()
         rep.check("UI 零控制台错误", not console_errors, "0", console_errors[:3])
         del os.environ["LANWATCH_RDAP_BASE"]
