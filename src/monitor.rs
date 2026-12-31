@@ -704,6 +704,7 @@ impl Monitor {
         let store2 = store.clone();
         let targets: Vec<crate::store::CertTargetDto> =
             tokio::task::spawn_blocking(move || store.list_cert_targets()).await??;
+        tracing::info!("DBG 证书轮启动: {} 目标", targets.len());
         if targets.is_empty() {
             return Ok(());
         }
@@ -762,6 +763,9 @@ impl Monitor {
             .buffer_unordered(16)
             .collect::<Vec<_>>()
             .await;
+        #[cfg(debug_assertions)]
+        eprintln!("DBG cert collect done: {}", results.len());
+        tracing::info!("DBG 证书探测完成: {} 条", results.len());
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
                 for (target, info) in &results {

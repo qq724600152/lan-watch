@@ -453,12 +453,147 @@ def run_scenario(quick: bool = False) -> Report:
         rep.metric("domains", domains())
         rep.metric("rdap_mock", rdap.responses)
         rep.metric("summary", summary)
+
+        # ---- 真实互联网数据采集（真实 RDAP / TLS 握手 / 真实域名，非 mock）----
+        # 必须在移除 RDAP_BASE 覆盖后重启服务：子进程环境在启动时定格
+        os.environ.pop("LANWATCH_RDAP_BASE", None)
+        real_server = Server("certs-real")
+        real_browser = None
+        real_console: list[str] = []
+        real_domains = ["cloudflare.com", "github.com", "example.com", "google.com"]
+        try:
+            real_server.start()
+            real_client = Client(real_server.url)
+            real_client.ensure_admin()
+            r = real_client.req("PUT", "/api/certs", {"targets": real_domains})
+            rep.check("真实域名目标写入", r.status_code == 200, "200",
+                      f'{r.status_code}: {r.text[:120]}')
+
+            def real_data():
+                return real_client.json("GET", "/api/certs")
+
+            deadline = time.time() + 120
+            rmap = {}
+            while time.time() < deadline:
+                data = real_data()
+                rmap = {d["host"]: d for d in data["domains"]}
+                if all(h in rmap and rmap[h]["ok"] and rmap[h]["source"] == "rdap"
+                       and rmap[h]["severity"] in ("ok", "warn") for h in real_domains):
+                    break
+                time.sleep(1.0)
+            rep.check("真实 RDAP 全部成功", len(rmap) == 4
+                      and all(rmap[h]["ok"] and rmap[h]["source"] == "rdap"
+                              and rmap[h]["severity"] in ("ok", "warn")
+                              for h in real_domains),
+                      "4 域名 RDAP 数据源=rdap 且到期正常",
+                      str({h: (rmap[h]["severity"], rmap[h]["days_left"]) for h in real_domains}))
+
+            for host in real_domains:
+                d = rmap[host]
+                plausible = d["expiration"] is not None and 0 < d["days_left"] <= 3700
+                rep.check(f"真实域名到期合理 {host}", plausible and bool(d["registrar"])
+                          and d["nameservers"],
+                          "0<剩余≤3700 天, 注册商/NS 非空",
+                          f'剩余={d["days_left"]}天, 注册商={d["registrar"]}, NS={d["nameservers"][:2]}')
+            rep.check("真实注册商核验 example.com=IANA 保留域",
+                      "assigned numbers authority" in (rmap["example.com"]["registrar"] or "").lower(),
+                      "注册商含 Assigned Numbers Authority（RFC 2606 保留域）",
+                      rmap["example.com"]["registrar"])
+            rep.check("DNS 服务商真实识别 github.com=第三方",
+                      rmap["github.com"]["dns_provider"] is not None
+                      and any("nsone" in ns for ns in rmap["github.com"]["nameservers"]),
+                      "第三方服务商 + nsone.net NS",
+                      f'{rmap["github.com"]["dns_provider"]}, ns={rmap["github.com"]["nameservers"][:2]}')
+            rep.check("自宿主 NS 不猜测（google.com 无服务商）",
+                      rmap["google.com"]["dns_provider"] is None
+                      and any(ns.endswith("google.com")
+                              for ns in rmap["google.com"]["nameservers"]),
+                      "provider=None 且 NS 为 google.com 自宿主",
+                      f'provider={rmap["google.com"]["dns_provider"]}, ns={rmap["google.com"]["nameservers"][:2]}')
+
+            # 真实 TLS 证书（真实网络可能偶发超时：失败目标经手动单目标检查重试）
+            sdata = real_data()
+            smap = {s["host"]: s for s in sdata["statuses"]}
+            retry_deadline = time.time() + 60
+            while time.time() < retry_deadline:
+                pending = [h for h in real_domains
+                           if smap[h]["severity"] in ("error", "unchecked")]
+                if not pending:
+                    break
+                for host in pending:
+                    rr = real_client.req("POST", "/api/certs/check", {"host": host})
+                    if rr.status_code == 200:
+                        body = rr.json()
+                        rep.note(f"手动重试 {host}",
+                                 f'severity={body.get("severity")}, '
+                                 f'剩余={body.get("status", {}).get("days_left")}')
+                sdata = real_data()
+                smap = {s["host"]: s for s in sdata["statuses"]}
+                time.sleep(1.0)
+            for host in real_domains:
+                s = smap[host]
+                ok_cert = (s["severity"] == "ok" and s["subject"] is not None
+                           and host.split(".")[0] in s["subject"].lower()
+                           and 0 < (s["days_left"] or 0) <= 400
+                           and s["fingerprint"] is not None and len(s["fingerprint"]) == 95
+                           and s["issuer"] is not None and s["issuer"] != s["subject"])
+                rep.check(f"真实 TLS 证书 {host}", ok_cert,
+                          "severity=ok, subject 含域名, CA 签发非自签, 剩余 1~400 天",
+                          f'subject={s["subject"]}, 签发者={s["issuer"]}, 剩余={s["days_left"]}天, '
+                          f'error={s["error"]}')
+
+            # 真实 UI：/certs 页逐行与 API 数据核对
+            with sync_playwright() as p:
+                real_browser = p.chromium.launch(headless=True)
+                ctx = real_browser.new_context(viewport={"width": 1600, "height": 900}, bypass_csp=True)
+                page = ctx.new_page()
+                page.on("console", lambda m: real_console.append(m.text) if m.type == "error" else None)
+                page.on("pageerror", lambda e: real_console.append(str(e)))
+                page.goto(real_server.url + "/", wait_until="domcontentloaded", timeout=20000)
+                page.fill("#login-user", "admin")
+                page.fill("#login-pass", "StrongPass123!")
+                page.click("#login-form button[type=submit]")
+                page.wait_for_function("document.getElementById('auth-overlay').hidden === true", timeout=10000)
+                page.goto(real_server.url + "/certs", wait_until="domcontentloaded", timeout=20000)
+                page.wait_for_function("document.querySelectorAll('#cert-list .row').length >= 4", timeout=15000)
+                ui_rows = page.evaluate("""
+                    [...document.querySelectorAll('#cert-list .row')].map(r => ({
+                        host: r.querySelector('.mono')?.textContent,
+                        days: r.querySelector('.days')?.textContent,
+                        text: r.textContent,
+                    }))
+                """)
+                ui_map = {r["host"].split(":")[0]: r for r in ui_rows}
+                mismatched = []
+                for host in real_domains:
+                    row = ui_map.get(host)
+                    cert_days = smap[host]["days_left"]
+                    cert_days_text = f"剩余 {cert_days} 天" if cert_days is not None else ""
+                    if not row or cert_days_text not in (row["days"] or ""):
+                        mismatched.append(host)
+                rep.check("UI 证书剩余天数与真实 API 一致", not mismatched,
+                          "4 域名 UI 证书天数 = 真实 TLS 探测数据", f"不一致: {mismatched}")
+                rep.check("UI 展示真实 DNS 服务商",
+                          all("DNS 服务商" in ui_map[h]["text"] for h in real_domains),
+                          "4 行均展示 DNS 服务商区块", "ok")
+                rep.check("真实数据页零控制台错误", not real_console, "0", real_console[:3])
+                real_browser.close()
+            rep.metric("real_rdap", rmap)
+            rep.metric("real_certs", {h: {k: smap[h][k] for k in ("severity", "days_left", "subject", "issuer")}
+                                      for h in real_domains if h in smap})
+        finally:
+            if real_browser is not None:
+                try:
+                    real_browser.close()
+                except Exception:
+                    pass
+            real_server.stop()
+            real_server.stop()
     finally:
         for s in (ok_server, warn_server, crit_server):
             if s:
                 s.close()
-        if "rdap" in dir():
-            rdap.close()
+        rdap.close()
         os.environ.pop("LANWATCH_RDAP_BASE", None)
         if server:
             server.stop()

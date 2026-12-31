@@ -314,6 +314,23 @@ mod tests {
     }
 
     #[test]
+    fn debug_real_probe() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let info = probe("cloudflare.com", 443, Duration::from_secs(15)).await;
+            eprintln!(
+                "DBG real probe: ok={} error={:?} subject={:?} days={:?} fp={:?}",
+                info.ok, info.error, info.subject, info.days_left, info.fingerprint
+            );
+            assert!(info.ok, "真实 TLS 探测应成功: {:?}", info.error);
+            assert!(info.subject.as_deref().unwrap_or("").contains("cloudflare"));
+        });
+    }
+
+    #[test]
     fn probe_fails_fast_for_unreachable_target() {
         // 不监听的回环端口：立即连接拒绝而非超时
         let port = free_tcp_port();
