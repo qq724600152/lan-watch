@@ -19,6 +19,7 @@
 - **CSV / JSON 导出**：设备清单与审计差异均可一键导出 CSV（带 BOM，Excel 直接打开；含引号/逗号/换行转义与公式注入防护）或 JSON；字段含 IP、MAC、实测 MAC、厂商、主机名、备注、规划状态、可用率、开放端口与绑定告警。
 - **新设备 Webhook 通知**：配置 `notify_webhook_url` 后，进程生命周期内每个首次出现的设备会异步 POST 一条 JSON（`{"event":"new_device","ip","mac","ts"}`，5 秒超时），适合接入 IM 机器人；重启后已入库设备作为基线不重复通知。
 - **空状态引导**：未配置扫描网段时主页显示三步引导卡，并列出本机网卡网段供一键复制；配置后自动隐藏。
+- **证书监测**：顶栏「证书监测」抽屉可添加特定域名或 IP（可含端口，如 `example.com`、`10.0.0.5:8443`、`[::1]:9443`），完成 TLS 握手并解析证书：剩余有效期、subject / 签发者、SAN、SHA256 指纹、生效 / 到期时间。剩余天数按阈值分色——正常绿色、将到期（默认 ≤30 天）黄色徽标、紧急（默认 ≤7 天）与过期整行橙红/红色闪烁、检查失败灰色并给出原因；顶栏按钮徽标显示紧急+过期+失败计数。启动即检查一轮，之后按 `cert_check_interval_secs`（默认 6 小时）自动复检，保存目标或点「立即检查」即时刷新。监测目标存于数据库（Web 全量替换管理），告警阈值 `cert_warn_days` / `cert_critical_days` 可在 Web 修改并即时生效。
 - **IP 使用区间 / MAC 历史**：每个 IP 的一段连续在线记为一条使用区间，记录 MAC、开始/结束时间与最近探测时间。长期在线只更新 `last_seen` 不重复写行，离线或 MAC 变化时闭合旧段并开新段；详情弹窗可查看该 IP 的全部使用区间。
 - **接入类型标注（LAN / 疑似 WiFi）**：按同一 MAC 合并重叠在线区间后，在所选滚动窗口（默认最近 24 小时，可切换 30 分钟 / 1 小时 / 24 小时 / 7 天）内统计在线率、上线次数与短会话次数。在线率 ≥90% 标注「LAN 接入」；未达 LAN 阈值且上线 ≥3 次或短会话（单次 <10 分钟）≥3 次标注「疑似 WiFi 接入」；其余标注「样本不足」。看板独立卡片、网格悬浮、设备清单与详情弹窗都会显示标注及判定依据（含窗口口径）。
 - **运行时调参**：Web 界面「参数设置」直接修改网段、排除 IP、超时、扫描间隔、并发、端口、离线阈值、历史保留天数等，即时生效并原地写回 `config.toml`（保留原有注释和示例）。修改「历史保留天数」会**立即触发一次清理**，无需等下一轮。
@@ -67,11 +68,11 @@ cargo build --release
 
 ## 飞牛 NAS（fnOS）FPK 安装包
 
-成品：`01-fnos-packaging/fpk/lan-watch-0.2.4-x86_64.fpk`（由官方 `fnpack 1.0.4` 打包，原生运行非 Docker）。
+成品：`01-fnos-packaging/fpk/lan-watch-0.2.5-x86_64.fpk`（由官方 `fnpack 1.0.4` 打包，原生运行非 Docker）。
 
 **安装与入口**
 
-- 飞牛应用中心 →「手动安装」选择 `.fpk`，或在 NAS 上执行 `appcenter-cli install-fpk lan-watch-0.2.4-x86_64.fpk`。
+- 飞牛应用中心 →「手动安装」选择 `.fpk`，或在 NAS 上执行 `appcenter-cli install-fpk lan-watch-0.2.5-x86_64.fpk`。
 - 桌面入口「LAN Watch 局域网在线监控」仅管理员可见（`allUsers = false`），以 `type=url` + 端口 `8787` 打开 `http://<NAS的IP>:8787`；图标为 64×64 / 256×256 PNG，入口图标随 NAS 的 HTTP/HTTPS 自适应。
 - 服务默认监听 `0.0.0.0:8787` 以便从 NAS 局域网访问；首次打开 Web 会引导创建管理员账号和密码（不清除既有监控数据），并需要一次性引导令牌（见应用日志 `lan-watch.log` 中的「首次安装引导令牌」或数据目录 `lan-watch-auth.setup.token`），之后新登录需验证，请设置强密码并在必要时用 NAS 防火墙限制来源 IP。如需本机独占，把配置目录的 `config.toml` 中 `listen` 改为 `127.0.0.1` 后重启。数据目录与 `config.toml` 权限被收紧为 `0700` / `0600`，日志超过 10MB 自动轮转。
 - 登录后在右上角「参数设置」填写要监控的 CIDR 网段，默认不扫描 NAS 网卡上的全部 IP。
@@ -142,6 +143,8 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 | `trend_hours` | `72` | 趋势图展示时长 |
 | `arp_refresh_every` | `3` | 被动 ARP 缓存与主动 ARP 探测的刷新周期（轮），主动探测按此门控并逐帧限速 |
 | `notify_webhook_url` | `""`（关闭） | 新设备接入通知 Webhook；http/https 地址，长度 ≤ 512，Web「参数设置」可改 |
+| `cert_warn_days` / `cert_critical_days` | `30` / `7` | 证书监测将到期 / 紧急阈值（天）；`warn < critical` 时自动拉齐，Web「证书监测」抽屉可改并即时生效 |
+| `cert_check_interval_secs` | `21600` | 证书自动复检间隔（秒），300~604800；启动后立即检查一轮 |
 | `log_level` | `info` | 日志级别 trace/debug/info/warn/error；可用环境变量 `RUST_LOG` 覆盖 |
 
 扫描目标上限为 65,536 个 IP，避免误配 `/8` 之类超大网段拖垮进程。各参数在启动时还会做范围钳制。Web「参数设置」写回时的数组上限：`subnets` ≤ 128 个网段、`exclude_ips` ≤ 4096 个 IP、`ports` ≤ 32 个端口，单项长度 ≤ 64 字符。`config.toml` 本身带有逐项注释和多网段、排除 IP、端口列表示例，Web 端保存配置只替换对应行，不会抹掉注释。
@@ -185,6 +188,9 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 | GET | `/api/devices/{ip}/history?limit=500` | 单 IP 状态变更历史 |
 | GET | `/api/devices/{ip}/usage?limit=200` | 单 IP 的 MAC / 使用时间区间 |
 | GET | `/api/audit` | 规划与实测差异审计（含六类差异明细与汇总） |
+| GET | `/api/certs` | 证书监测状态：`targets` / `statuses`（含 `severity` 与 `days_left`）/ `summary` / `thresholds` |
+| PUT | `/api/certs` | 全量替换监测目标，body：`{"targets":["example.com","10.0.0.5:8443"]}`，≤256 条，保存后立即检查 |
+| POST | `/api/certs/check` | 立即检查：body `{"host","port"?}` 为单目标并返回最新状态；`{}` 触发全量检查 |
 | GET | `/api/export/devices?format=csv|json` | 导出设备清单（CSV 带 BOM 与转义；JSON 为 DeviceDto 数组，含 vendor / plan_status） |
 | GET | `/api/export/audit?format=csv|json` | 导出审计差异整改清单 |
 | GET | `/api/labels` | 全部 IP 规划（含状态、备注、实测 MAC 与告警） |

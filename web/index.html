@@ -9,9 +9,11 @@
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/labels.css">
   <link rel="stylesheet" href="/audit.css">
+  <link rel="stylesheet" href="/cert.css">
   <script src="/echarts.min.js" defer></script>
   <script src="/labels.js" defer></script>
   <script src="/audit.js" defer></script>
+  <script src="/cert.js" defer></script>
 </head>
 <body>
   <div class="app">
@@ -34,6 +36,7 @@
         <button class="btn" id="btn-scan">立即扫描</button>
         <button class="btn" id="btn-labels" title="配置 IP / MAC / 备注（名字）与规划状态">IP 规划</button>
         <button class="btn" id="btn-audit" title="查看规划与实测差异并批量处理">规划审计</button>
+        <button class="btn" id="btn-certs" title="监测特定域名 / IP 的证书有效期与信息">证书监测</button>
         <button class="btn btn-primary" id="btn-config">参数设置</button>
         <span class="auth-user" id="auth-user" hidden></span>
         <button class="btn" id="btn-logout" hidden>退出登录</button>

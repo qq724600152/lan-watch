@@ -23,6 +23,7 @@ import test_ui
 import test_system
 import test_audit
 import test_features
+import test_certs
 
 SCENARIOS = {
     "probe": ("网络探测可靠性（254 / 510 / 1022，/24 / /23 / /22）", test_probe.run_scenario),
@@ -31,6 +32,7 @@ SCENARIOS = {
     "system": ("系统整体可靠性、安全防黑与浸泡", test_system.run_scenario),
     "audit": ("IP 规划状态、差异审计、MAC 冲突与批量处理", test_audit.run_scenario),
     "features": ("易用性增强：导出 / OUI / ARP 黄态 / Webhook / 引导", test_features.run_scenario),
+    "certs": ("证书监测：有效期、信息与分色闪烁告警", test_certs.run_scenario),
 }
 
 

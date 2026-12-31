@@ -1,6 +1,7 @@
 mod api;
 mod arp;
 mod auth;
+mod certs;
 mod config;
 mod enrich;
 mod monitor;

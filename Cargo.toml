@@ -1,6 +1,6 @@
 [package]
 name = "lan-watch"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 
 [dependencies]
@@ -17,7 +17,10 @@ ipnet = "2.12.3"
 rand = "0.10.5"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustls = "0.23"
+rustls-pki-types = "1"
 sha2 = "0.10.9"
+x509-parser = "0.16"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 surge-ping = "0.9.1"

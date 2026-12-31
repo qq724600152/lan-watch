@@ -120,6 +120,8 @@ pub struct Monitor {
     enrich_gate: Arc<Semaphore>,
     /// 进程生命周期内已见过的设备 IP 基线：首次出现的新设备触发 Webhook 通知。
     known_devices: Arc<Mutex<HashSet<String>>>,
+    /// 证书监测：立即触发一轮全量检查的许可（Web 保存目标 / 手动检查时使用）。
+    cert_trigger: Arc<tokio::sync::Semaphore>,
 }
 
 impl Monitor {
@@ -131,6 +133,7 @@ impl Monitor {
         shutdown: Arc<Notify>,
         scan_trigger: mpsc::Sender<()>,
     ) -> Self {
+        let cert_trigger = Arc::new(tokio::sync::Semaphore::new(0));
         Self {
             store: store.clone(),
             auth,
@@ -152,6 +155,7 @@ impl Monitor {
             snapshot_dirty: AtomicBool::new(false),
             enrich_gate: Arc::new(Semaphore::new(16)),
             known_devices: Arc::new(Mutex::new(store.all_device_ips().unwrap_or_default())),
+            cert_trigger,
             maintenance: Arc::new(RwLock::new(MaintenanceDto {
                 retention_days: crate::config::Config::default().history_retention_days,
                 last_prune: None,
@@ -213,6 +217,18 @@ impl Monitor {
                         }
                         _ = shutdown.notified() => break,
                     }
+                }
+            });
+        }
+
+        // 证书监测循环：独立于扫描主循环，启动即检查一轮，之后按配置间隔复检；
+        // Web 保存目标 / 手动「立即检查」会经 cert_trigger 通道立即触发。
+        {
+            let monitor = self.clone();
+            let shutdown = self.shutdown.clone();
+            tokio::spawn(async move {
+                if let Err(err) = monitor.cert_loop(shutdown).await {
+                    tracing::warn!("证书监测循环异常退出: {err}");
                 }
             });
         }
@@ -628,6 +644,75 @@ impl Monitor {
             *last_push = Instant::now();
             self.broadcast_snapshot().await;
         }
+        Ok(())
+    }
+
+    /// Web 侧触发的证书立即检查；许可会被循环消费，多余许可合并不产生重复轮次。
+    pub fn trigger_cert_check(&self) {
+        self.cert_trigger.add_permits(1);
+    }
+
+    /// 证书监测循环：首次立即检查，之后每 cert_check_interval_secs 复检一轮，
+    /// 或被 trigger 立即唤醒；间隔读取运行时配置，支持 Web 热更新。
+    async fn cert_loop(self: Arc<Self>, shutdown: Arc<Notify>) -> anyhow::Result<()> {
+        loop {
+            let interval = {
+                let cfg = self.config.read().await;
+                Duration::from_secs(cfg.cert_check_interval_secs)
+            };
+            let permit = tokio::select! {
+                permit = self.cert_trigger.clone().acquire_owned() => permit.ok(),
+                _ = tokio::time::sleep(interval) => None,
+                _ = shutdown.notified() => return Ok(()),
+            };
+            drop(permit);
+            if let Err(err) = self.run_cert_round().await {
+                tracing::warn!("证书监测轮次失败，下轮重试: {err}");
+            }
+        }
+    }
+
+    /// 一轮证书检查：并发探测全部目标并写库。
+    async fn run_cert_round(&self) -> anyhow::Result<()> {
+        let (warn_days, critical_days) = {
+            let cfg = self.config.read().await;
+            (cfg.cert_warn_days, cfg.cert_critical_days)
+        };
+        let store = self.store.clone();
+        let store2 = store.clone();
+        let targets: Vec<crate::store::CertTargetDto> =
+            tokio::task::spawn_blocking(move || store.list_cert_targets()).await??;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let results = futures::stream::iter(targets)
+            .map(|target| async move {
+                let info =
+                    crate::certs::probe(&target.host, target.port, Duration::from_secs(8)).await;
+                (target, info)
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>()
+            .await;
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                for (target, info) in &results {
+                    let severity = match info.days_left {
+                        Some(days) => crate::certs::severity(days, warn_days, critical_days),
+                        None => "error",
+                    };
+                    if let Err(err) =
+                        store2.upsert_cert_status(&target.host, target.port, info, severity)
+                    {
+                        tracing::warn!("写入证书状态失败: {err}");
+                    }
+                }
+            })
+            .await;
+            if let Err(err) = result {
+                tracing::warn!("证书状态落库任务异常: {err}");
+            }
+        });
         Ok(())
     }
 

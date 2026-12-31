@@ -1,0 +1,48 @@
+/* 证书监测抽屉：到期分色与闪烁 */
+#cert-overlay { position: fixed; inset: 0; background: rgba(4,8,18,.82); display: flex; z-index: 220; }
+#cert-overlay[hidden] { display: none; }
+#cert-overlay .drawer {
+  margin-left: auto; height: 100%; width: min(760px, 100%); background: var(--panel, #10182b);
+  border-left: 1px solid var(--line, #2a3752); padding: 22px; overflow-y: auto; box-sizing: border-box;
+}
+#cert-overlay .drawer-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+#cert-overlay .drawer-head h2 { margin: 0; font-size: 17px; }
+#cert-overlay .drawer-desc { color: var(--muted, #8c9ab4); font-size: 12px; line-height: 1.6; margin: 0 0 14px; }
+#cert-overlay form { display: flex; flex-direction: column; gap: 12px; margin-bottom: 12px; }
+#cert-overlay .form-row { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: end; }
+#cert-overlay label { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: #c3cee0; }
+#cert-overlay input {
+  background: #0d1424; border: 1px solid var(--line, #2a3752); color: var(--text, #eef4ff);
+  border-radius: 7px; padding: 8px 10px; font: inherit; box-sizing: border-box;
+}
+#cert-overlay input:focus { outline: none; border-color: var(--cyan, #40c9ff); }
+.cert-list { display: flex; flex-direction: column; gap: 7px; max-height: 50vh; overflow-y: auto; }
+.cert-row {
+  display: flex; align-items: flex-start; gap: 10px; font-size: 12px;
+  padding: 9px 10px; background: #131c31; border: 1px solid var(--line, #2a3752); border-radius: 8px;
+}
+.cert-row > .btn { padding: 4px 9px; font-size: 11px; flex-shrink: 0; }
+.cert-badge {
+  display: inline-block; font-size: 10px; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid; font-weight: 650; margin-left: 4px;
+}
+.cert-badge.sev-ok { color: #5ce6b0; border-color: rgba(47,224,166,.45); background: rgba(47,224,166,.1); }
+.cert-badge.sev-warn { color: #ffd166; border-color: rgba(255,209,102,.5); background: rgba(255,209,102,.12); }
+.cert-badge.sev-critical { color: #ff8b99; border-color: rgba(255,107,122,.6); background: rgba(255,107,122,.14); }
+.cert-badge.sev-expired { color: #ff5c6c; border-color: rgba(255,92,108,.7); background: rgba(255,92,108,.16); }
+.cert-badge.sev-error, .cert-badge.sev-unchecked { color: #8c9ab4; border-color: rgba(140,154,180,.4); background: rgba(140,154,180,.1); }
+.cert-days { color: var(--text, #eef4ff); margin-left: 6px; font-variant-numeric: tabular-nums; }
+.cert-row.sev-warn { border-color: rgba(255,209,102,.45); }
+.cert-row.sev-critical { border-color: rgba(255,107,122,.7); background: rgba(255,107,122,.07); }
+.cert-row.sev-expired { border-color: rgba(255,92,108,.85); background: rgba(255,92,108,.1); }
+.cert-row.sev-error { border-color: rgba(140,154,180,.4); }
+.cert-fp { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; word-break: break-all; }
+/* 紧急 / 过期：整行橙红闪烁（与绑定不符格子同节奏，一眼可辨） */
+@keyframes cert-flash {
+  0%, 100% { border-color: rgba(255,107,122,.45); background: rgba(255,107,122,.05); }
+  50% { border-color: rgba(255,107,122,.95); background: rgba(255,107,122,.16); }
+}
+.cert-row.cert-flash { animation: cert-flash 1.2s ease-in-out infinite; }
+@media (max-width: 720px) {
+  #cert-overlay .form-row { grid-template-columns: 1fr; }
+}

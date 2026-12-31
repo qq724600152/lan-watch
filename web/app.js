@@ -877,6 +877,24 @@
     } catch (_) {}
   }
 
+  let lastCertBadgeAt = 0;
+  async function refreshCertBadge(force = false) {
+    const btn = $('btn-certs');
+    if (!btn || authRequired) return;
+    const now = Date.now();
+    if (!force && now - lastCertBadgeAt < 60_000) return;
+    lastCertBadgeAt = now;
+    try {
+      const res = await fetch('/api/certs', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      const urgent = (data.summary?.critical || 0) + (data.summary?.expired || 0) + (data.summary?.error || 0);
+      const total = data.summary?.total || 0;
+      btn.textContent = urgent > 0 ? `证书监测 ⚠ ${urgent}` : (total > 0 ? `证书监测 (${total})` : '证书监测');
+      btn.classList.toggle('audit-alert', urgent > 0);
+    } catch (_) {}
+  }
+
   async function fetchSnapshot() {
     const seq = ++snapshotSeq;
     try {
@@ -888,6 +906,7 @@
       setFetchError('snapshot', null);
       scheduleRender(data);
       refreshAuditBadge();
+      refreshCertBadge();
     } catch (err) {
       console.error('获取快照失败:', err);
       setFetchError('snapshot', '快照请求失败');
@@ -1560,6 +1579,11 @@
         refreshAuditBadge();
       });
     }
+    if (window.CertUI) {
+      window.CertUI.init(() => {
+        refreshCertBadge(true);
+      });
+    }
     document.querySelectorAll('[data-close]').forEach((button) => {
       button.addEventListener('click', () => closeOverlay(button.dataset.close));
     });
@@ -1573,7 +1597,7 @@
       // labels/audit 自带同构陷阱（供 /wall 使用）：已处理过的 Tab 不再重复跳动焦点。
       if (event.key === 'Tab') {
         if (event.defaultPrevented) return;
-        const overlay = ['audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay']
+        const overlay = ['cert-overlay', 'audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay']
           .map((id) => $(id)).find((o) => o && !o.hidden)
           || (!$('auth-overlay').hidden ? $('auth-overlay') : null);
         if (overlay) {
@@ -1599,17 +1623,19 @@
       }
       if (event.key !== 'Escape' || authRequired || event.defaultPrevented) return;
       // 只关闭最上层可见弹窗，不误伤正在编辑的配置抽屉或登录覆盖层。
-      const topmost = ['audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay'].find((id) => {
+      const topmost = ['cert-overlay', 'audit-overlay', 'labels-overlay', 'detail-overlay', 'config-overlay'].find((id) => {
         const el = $(id);
         return el && !el.hidden;
       });
-      if (topmost === 'audit-overlay' && window.AuditUI) window.AuditUI.close();
+      if (topmost === 'cert-overlay' && window.CertUI) window.CertUI.close();
+      else if (topmost === 'audit-overlay' && window.AuditUI) window.AuditUI.close();
       else if (topmost === 'labels-overlay' && window.LabelsUI) window.LabelsUI.close();
       else if (topmost) closeOverlay(topmost);
     });
   }
 
   function closeOverlay(id) {
+    if (id === 'cert-overlay' && window.CertUI) return window.CertUI.close();
     if (id === 'audit-overlay' && window.AuditUI) return window.AuditUI.close();
     if (id === 'labels-overlay' && window.LabelsUI) return window.LabelsUI.close();
     const overlay = $(id);
@@ -1643,6 +1669,7 @@
     setConfigDirty(false);
     if (window.LabelsUI) window.LabelsUI.close(true);
     if (window.AuditUI) window.AuditUI.close(true);
+    if (window.CertUI) window.CertUI.close();
     for (const id of ['config-overlay', 'detail-overlay']) {
       const el = $(id);
       if (el) el.hidden = true;

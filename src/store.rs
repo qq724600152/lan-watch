@@ -67,6 +67,45 @@ pub struct DeviceDto {
     pub binding_warning: Option<String>,
 }
 
+/// 证书监测目标。
+#[derive(Debug, Clone, Serialize)]
+pub struct CertTargetDto {
+    pub host: String,
+    pub port: u16,
+    pub added_at: i64,
+}
+
+/// 证书监测单条状态（含剩余天数与告警分级）。
+#[derive(Debug, Clone, Serialize)]
+pub struct CertStatusDto {
+    pub host: String,
+    pub port: u16,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub subject: Option<String>,
+    pub issuer: Option<String>,
+    pub not_before: Option<i64>,
+    pub not_after: Option<i64>,
+    pub days_left: Option<i64>,
+    /// expired / critical / warn / ok / error（尚未检查或检查失败）
+    pub severity: String,
+    pub san: Vec<String>,
+    pub fingerprint: Option<String>,
+    pub checked_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct CertSummaryDto {
+    pub total: usize,
+    pub ok: usize,
+    pub warn: usize,
+    pub critical: usize,
+    pub expired: usize,
+    pub error: usize,
+    /// 最紧急的剩余天数（无任何有效状态时为 None）。
+    pub min_days_left: Option<i64>,
+}
+
 /// 用户为网段内 IP 配置的静态 MAC 与备注（名字）及规划状态。
 #[derive(Debug, Clone, Serialize)]
 pub struct IpLabelDto {
@@ -415,6 +454,29 @@ impl Store {
                 mac TEXT,
                 note TEXT NOT NULL DEFAULT '',
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cert_targets (
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 443,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (host, port)
+            );
+
+            CREATE TABLE IF NOT EXISTS cert_status (
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                ok INTEGER NOT NULL,
+                error TEXT,
+                subject TEXT,
+                issuer TEXT,
+                not_before INTEGER,
+                not_after INTEGER,
+                days_left INTEGER,
+                san TEXT,
+                fingerprint TEXT,
+                checked_at INTEGER NOT NULL,
+                PRIMARY KEY (host, port)
             );
             "#,
         )?;
@@ -1171,6 +1233,181 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
         conn.execute("DELETE FROM ip_labels WHERE ip = ?1", params![ip])?;
         Ok(())
+    }
+
+    /// 全量替换证书监测目标（单事务）；返回实际写入条数。
+    pub fn replace_cert_targets(&self, targets: &[(String, u16)]) -> anyhow::Result<usize> {
+        let ts = now_ms();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM cert_targets", [])?;
+        let mut affected = 0usize;
+        for (host, port) in targets {
+            affected += tx.execute(
+                "INSERT INTO cert_targets (host, port, added_at) VALUES (?1, ?2, ?3)",
+                params![host, *port as i64, ts],
+            )?;
+        }
+        // 被移除的目标同步清掉旧状态，避免幽灵条目。
+        tx.execute(
+            "DELETE FROM cert_status WHERE NOT EXISTS \
+             (SELECT 1 FROM cert_targets t WHERE t.host = cert_status.host AND t.port = cert_status.port)",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(affected)
+    }
+
+    pub fn list_cert_targets(&self) -> anyhow::Result<Vec<CertTargetDto>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt =
+            conn.prepare("SELECT host, port, added_at FROM cert_targets ORDER BY host, port")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(CertTargetDto {
+                    host: row.get(0)?,
+                    port: row.get::<_, i64>(1)? as u16,
+                    added_at: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// 写入一次证书探测结果；`severity` 由调用方按配置阈值计算后入库。
+    pub fn upsert_cert_status(
+        &self,
+        host: &str,
+        port: u16,
+        info: &crate::certs::CertInfo,
+        severity: &str,
+    ) -> anyhow::Result<()> {
+        let _ = severity;
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        conn.execute(
+            "INSERT INTO cert_status (host, port, ok, error, subject, issuer, not_before, \
+             not_after, days_left, san, fingerprint, checked_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+             ON CONFLICT(host, port) DO UPDATE SET ok = excluded.ok, error = excluded.error, \
+             subject = excluded.subject, issuer = excluded.issuer, not_before = excluded.not_before, \
+             not_after = excluded.not_after, days_left = excluded.days_left, san = excluded.san, \
+             fingerprint = excluded.fingerprint, checked_at = excluded.checked_at",
+            params![
+                host,
+                port as i64,
+                info.ok,
+                info.error,
+                info.subject,
+                info.issuer,
+                info.not_before,
+                info.not_after,
+                info.days_left,
+                serde_json::to_string(&info.san)?,
+                info.fingerprint,
+                now_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 证书目标及其最新状态；告警分级按配置阈值计算，未检查过的为 unchecked。
+    pub fn list_cert_status(
+        &self,
+        warn_days: u32,
+        critical_days: u32,
+    ) -> anyhow::Result<(Vec<CertStatusDto>, CertSummaryDto)> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare(
+            "SELECT t.host, t.port, COALESCE(s.ok, -1), s.error, s.subject, s.issuer, \
+             s.not_before, s.not_after, s.days_left, s.san, s.fingerprint, COALESCE(s.checked_at, 0) \
+             FROM cert_targets t \
+             LEFT JOIN cert_status s ON s.host = t.host AND s.port = t.port \
+             ORDER BY t.host, t.port",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, i64>(11)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        let mut items = Vec::with_capacity(rows.len());
+        let mut summary = CertSummaryDto {
+            total: rows.len(),
+            ..Default::default()
+        };
+        for (host, port, ok, error, subject, issuer, nb, na, days_left, san, fp, checked_at) in rows
+        {
+            let san_list: Vec<String> = san
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default();
+            let severity = if ok < 0 {
+                "unchecked".to_string()
+            } else if ok == 0 {
+                "error".to_string()
+            } else {
+                match days_left {
+                    Some(days) => {
+                        crate::certs::severity(days, warn_days, critical_days).to_string()
+                    }
+                    None => "error".to_string(),
+                }
+            };
+            match severity.as_str() {
+                "ok" => summary.ok += 1,
+                "warn" => summary.warn += 1,
+                "critical" => summary.critical += 1,
+                "expired" => summary.expired += 1,
+                _ => summary.error += 1,
+            }
+            if let Some(days) = days_left
+                && severity != "error"
+                && severity != "unchecked"
+            {
+                summary.min_days_left =
+                    Some(summary.min_days_left.map_or(days, |min: i64| min.min(days)));
+            }
+            items.push(CertStatusDto {
+                host,
+                port: port as u16,
+                ok: ok == 1,
+                error,
+                subject,
+                issuer,
+                not_before: nb,
+                not_after: na,
+                days_left,
+                severity,
+                san: san_list,
+                fingerprint: fp,
+                checked_at,
+            });
+        }
+        Ok((items, summary))
     }
 
     /// 规划 vs 实测差异审计：把静态绑定不符、全局 MAC 冲突、违规在线、

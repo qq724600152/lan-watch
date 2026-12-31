@@ -130,7 +130,9 @@ pub fn router(state: AppState) -> Router {
         .route("/labels/{ip}", delete(delete_label))
         .route("/audit", get(audit))
         .route("/export/devices", get(export_devices))
-        .route("/export/audit", get(export_audit));
+        .route("/export/audit", get(export_audit))
+        .route("/certs", get(list_certs).put(replace_certs))
+        .route("/certs/check", post(check_certs));
 
     let guarded = Router::new()
         .nest("/api", public_api.merge(api))
@@ -149,6 +151,8 @@ pub fn router(state: AppState) -> Router {
         .route("/labels.css", get(labels_css))
         .route("/audit.js", get(audit_js))
         .route("/audit.css", get(audit_css))
+        .route("/cert.js", get(cert_js))
+        .route("/cert.css", get(cert_css))
         .merge(guarded)
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(from_fn(security_headers))
@@ -346,6 +350,21 @@ async fn labels_js() -> Response {
 
 async fn audit_js() -> Response {
     js(include_str!("../web/audit.js"))
+}
+
+async fn cert_js() -> Response {
+    js(include_str!("../web/cert.js"))
+}
+
+async fn cert_css() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        include_str!("../web/cert.css"),
+    )
+        .into_response()
 }
 
 async fn audit_css() -> Response {
@@ -725,6 +744,117 @@ async fn audit(State(state): State<AppState>) -> ApiResult<Json<crate::store::Au
 #[derive(Debug, Deserialize)]
 pub struct ExportQuery {
     pub format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CertTargetsPayload {
+    pub targets: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CertCheckPayload {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+}
+
+async fn cert_state(state: &AppState) -> ApiResult<serde_json::Value> {
+    let (warn, critical) = {
+        let cfg = state.monitor.config.read().await;
+        (cfg.cert_warn_days, cfg.cert_critical_days)
+    };
+    let store = state.monitor.store.clone();
+    let (statuses, summary) =
+        tokio::task::spawn_blocking(move || store.list_cert_status(warn, critical))
+            .await
+            .map_err(|err| anyhow::anyhow!("证书状态查询任务失败: {err}"))??;
+    Ok(json!({
+        "statuses": statuses,
+        "summary": summary,
+        "thresholds": { "warn": warn, "critical": critical },
+    }))
+}
+
+async fn list_certs(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let targets = {
+        let store = state.monitor.store.clone();
+        tokio::task::spawn_blocking(move || store.list_cert_targets())
+            .await
+            .map_err(|err| anyhow::anyhow!("证书目标查询任务失败: {err}"))??
+    };
+    let mut value = cert_state(&state).await?;
+    value["targets"] = json!(targets);
+    Ok(Json(value))
+}
+
+async fn replace_certs(
+    State(state): State<AppState>,
+    Json(payload): Json<CertTargetsPayload>,
+) -> ApiResult<Json<Value>> {
+    if payload.targets.len() > 256 {
+        return Err(bad_request("证书监测目标最多 256 个"));
+    }
+    let mut parsed: Vec<(String, u16)> = Vec::new();
+    for raw in &payload.targets {
+        let (host, port) = crate::certs::parse_target(raw).map_err(ApiError::from)?;
+        if !parsed.iter().any(|(h, p)| h == &host && p == &port) {
+            parsed.push((host, port));
+        }
+    }
+    let store = state.monitor.store.clone();
+    let affected = tokio::task::spawn_blocking(move || store.replace_cert_targets(&parsed))
+        .await
+        .map_err(|err| anyhow::anyhow!("证书目标保存任务失败: {err}"))??;
+    state.monitor.trigger_cert_check();
+    Ok(Json(json!({
+        "ok": true,
+        "affected": affected,
+        "message": format!("已保存 {affected} 个证书监测目标并立即开始检查"),
+    })))
+}
+
+async fn check_certs(
+    State(state): State<AppState>,
+    body: Option<Json<CertCheckPayload>>,
+) -> ApiResult<Json<Value>> {
+    let payload = body.map(|Json(v)| v).unwrap_or(CertCheckPayload {
+        host: None,
+        port: None,
+    });
+    match (payload.host.as_deref(), payload.port) {
+        (Some(host), _) => {
+            let (host, port) = crate::certs::parse_target(host).map_err(ApiError::from)?;
+            let port = payload.port.unwrap_or(port);
+            let (warn, critical) = {
+                let cfg = state.monitor.config.read().await;
+                (cfg.cert_warn_days, cfg.cert_critical_days)
+            };
+            let info = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                crate::certs::probe(&host, port, std::time::Duration::from_secs(8)),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("证书检查超时"))?;
+            let severity = match info.days_left {
+                Some(days) => crate::certs::severity(days, warn, critical).to_string(),
+                None => "error".to_string(),
+            };
+            let store = state.monitor.store.clone();
+            let info_for_db = info.clone();
+            let severity_for_db = severity.clone();
+            tokio::task::spawn_blocking(move || {
+                store.upsert_cert_status(&host, port, &info_for_db, &severity_for_db)
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("证书状态写入任务失败: {err}"))??;
+            Ok(Json(
+                json!({ "ok": true, "status": info, "severity": severity }),
+            ))
+        }
+        _ => {
+            state.monitor.trigger_cert_check();
+            Ok(Json(json!({ "ok": true, "message": "已触发全量证书检查" })))
+        }
+    }
 }
 
 /// CSV 字段转义：包含逗号/引号/换行时加引号并双写引号；

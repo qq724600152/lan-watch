@@ -102,6 +102,13 @@ pub struct Config {
     /// 新设备接入通知 Webhook（POST JSON）；留空关闭。
     pub notify_webhook_url: String,
 
+    /// 证书监测：将到期告警阈值（天）。剩余 ≤ warn 视为「将到期」。
+    pub cert_warn_days: u32,
+    /// 证书监测：紧急告警阈值（天）。剩余 ≤ critical 视为「紧急」，格子/列表闪烁。
+    pub cert_critical_days: u32,
+    /// 证书自动复检间隔（秒），启动后立即检查一轮。
+    pub cert_check_interval_secs: u64,
+
     pub log_level: String,
 }
 
@@ -137,6 +144,9 @@ impl Default for Config {
             arp_refresh_every: 3,
             trend_hours: 72,
             notify_webhook_url: String::new(),
+            cert_warn_days: 30,
+            cert_critical_days: 7,
+            cert_check_interval_secs: 21_600,
             log_level: "info".into(),
         }
     }
@@ -287,6 +297,9 @@ impl Config {
         "offline_check_secs",
         "enable_service_probe",
         "notify_webhook_url",
+        "cert_warn_days",
+        "cert_critical_days",
+        "cert_check_interval_secs",
         "listen",
         "port",
         "data_dir",
@@ -334,6 +347,9 @@ impl Config {
                     .replace('\\', "\\\\")
                     .replace('"', "\\\"")
             ),
+            "cert_warn_days" => self.cert_warn_days.to_string(),
+            "cert_critical_days" => self.cert_critical_days.to_string(),
+            "cert_check_interval_secs" => self.cert_check_interval_secs.to_string(),
             _ => return None,
         })
     }
@@ -391,6 +407,13 @@ impl Config {
         {
             anyhow::bail!("notify_webhook_url 必须以 http:// 或 https:// 开头");
         }
+        // 证书监测阈值：warn 不得小于 critical（warn 覆盖更长的提前量）。
+        self.cert_warn_days = self.cert_warn_days.clamp(1, 365);
+        self.cert_critical_days = self.cert_critical_days.clamp(1, 365);
+        if self.cert_warn_days < self.cert_critical_days {
+            self.cert_warn_days = self.cert_critical_days;
+        }
+        self.cert_check_interval_secs = self.cert_check_interval_secs.clamp(300, 604_800);
         self.ports.retain(|p| *p != 0);
         self.ports.sort_unstable();
         self.ports.dedup();
@@ -450,6 +473,9 @@ pub struct ConfigPatch {
     pub history_retention_days: Option<u32>,
     pub trend_hours: Option<u32>,
     pub notify_webhook_url: Option<String>,
+    pub cert_warn_days: Option<u32>,
+    pub cert_critical_days: Option<u32>,
+    pub cert_check_interval_secs: Option<u64>,
 }
 
 impl ConfigPatch {
@@ -516,6 +542,9 @@ impl ConfigPatch {
         maybe!(history_retention_days);
         maybe!(trend_hours);
         maybe!(notify_webhook_url);
+        maybe!(cert_warn_days);
+        maybe!(cert_critical_days);
+        maybe!(cert_check_interval_secs);
     }
 
     /// 本次请求实际包含了哪些字段（只写这些字段，避免覆盖用户手改内容）。
@@ -553,6 +582,9 @@ impl ConfigPatch {
         present!(history_retention_days);
         present!(trend_hours);
         present!(notify_webhook_url);
+        present!(cert_warn_days);
+        present!(cert_critical_days);
+        present!(cert_check_interval_secs);
         keys
     }
 }
