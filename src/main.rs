@@ -24,7 +24,24 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let mut cfg = Config::load_or_create(&cli.config)?;
+    // 配置路径锚定 exe 所在目录：双击 exe 或从任意工作目录启动都读到同一份
+    // config.toml / 数据目录，杜绝「换目录启动 → 扫描网段丢失」的假象。
+    let config_path = match &cli.config {
+        Some(path) => path.clone(),
+        None => std::env::current_exe()?
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("config.toml"),
+    };
+    let mut cfg = Config::load_or_create(&config_path)?;
+    // 相对 data_dir 以 config 文件所在目录为基准，与 Web 原地写回同一份文件。
+    if cfg.data_dir.is_relative() {
+        let base = config_path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        cfg.data_dir = base.join(&cfg.data_dir);
+    }
     let cli_overrides = cli_override_keys(&cli);
     cfg.apply_cli(&cli);
     cfg.validate()?;
@@ -37,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     fs::create_dir_all(&cfg.data_dir)?;
-    restrict_private_paths(&cli.config, &cfg.data_dir);
+    restrict_private_paths(&config_path, &cfg.data_dir);
     // 可选的 OUI 厂商扩展表：数据目录下 oui.csv（`前缀或完整MAC,厂商`）。
     match oui::load_extra_file(&cfg.data_dir.join("oui.csv")) {
         Ok(count) if count > 0 => tracing::info!("已加载 OUI 厂商扩展表 {count} 条"),
@@ -81,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         monitor: monitor.clone(),
         auth,
-        config_path: Arc::new(cli.config.clone()),
+        config_path: Arc::new(config_path.clone()),
         cli_overrides: Arc::new(cli_overrides),
         ws_gate: Arc::new(Semaphore::new(32)),
     };

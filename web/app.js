@@ -777,10 +777,31 @@
     }
   }
 
+  // 「全红」自诊断：本轮在线为 0 时展示三通道命中统计与建议，帮助区分
+  // 探测通道被拦（ICMP 不可用 / TCP 全关）与网络里确实没有设备。
+  function syncProbeDiag(data) {
+    const el = $('probe-diag');
+    if (!el) return;
+    const scan = data.scan || {};
+    const stats = data.stats || {};
+    const targets = scan.targets || 0;
+    if (targets === 0 || (scan.cycles || 0) === 0 || stats.online > 0) {
+      el.hidden = true;
+      return;
+    }
+    const icmp = scan.icmp_available ? '可用' : '不可用';
+    const base = `诊断：ICMP ${icmp} · TCP 命中 ${scan.tcp_hits ?? 0} · ICMP 命中 ${scan.icmp_hits ?? 0} · ARP 表 ${scan.arp_entries ?? 0} 条`;
+    el.textContent = (scan.tcp_hits ?? 0) === 0 && (scan.icmp_hits ?? 0) === 0
+      ? `${base} · 全部通道未命中：建议以管理员运行启用 ICMP，或在参数设置增加常见端口（445/80/3389…），并确认防火墙放行`
+      : `${base} · 部分通道未命中，请核对端口与防火墙设置`;
+    el.hidden = false;
+  }
+
   function render(data) {
     if (!data || !data.stats) return;
     rawSnapshot = data;
     syncSetupGuide(data);
+    syncProbeDiag(data);
     updateDomainOptions(data);
     snapshot = domainData(data);
     renderKpis(snapshot);

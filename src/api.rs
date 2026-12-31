@@ -758,9 +758,13 @@ pub struct CertCheckPayload {
 }
 
 async fn cert_state(state: &AppState) -> ApiResult<serde_json::Value> {
-    let (warn, critical) = {
+    let (warn, critical, interval) = {
         let cfg = state.monitor.config.read().await;
-        (cfg.cert_warn_days, cfg.cert_critical_days)
+        (
+            cfg.cert_warn_days,
+            cfg.cert_critical_days,
+            cfg.cert_check_interval_secs,
+        )
     };
     let store = state.monitor.store.clone();
     let (statuses, summary) =
@@ -770,7 +774,7 @@ async fn cert_state(state: &AppState) -> ApiResult<serde_json::Value> {
     Ok(json!({
         "statuses": statuses,
         "summary": summary,
-        "thresholds": { "warn": warn, "critical": critical },
+        "thresholds": { "warn": warn, "critical": critical, "interval_secs": interval },
     }))
 }
 

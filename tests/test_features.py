@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -145,6 +146,49 @@ def run_scenario(quick: bool = False) -> Report:
         time.sleep(8)
         still_one = all(h.get("ip") != another for h in hook.hits)
         rep.check("Webhook 关闭后静默", still_one, "无新增通知", f'hits={len(hook.hits)}')
+
+        # 便携化回归：从任意工作目录启动（不带 --config），必须读 exe 同目录配置与数据
+        import os
+        import shutil
+        import subprocess
+        from harness import EXE, fresh_dir
+        portable = fresh_dir("features-portable")
+        (portable / "elsewhere").mkdir(exist_ok=True)
+        shutil.copyfile(EXE, portable / "lan-watch.exe")
+        cfg_text = open("config.toml", encoding="utf-8").read().replace(
+            'subnets = []', 'subnets = ["127.0.0.0/30"]')
+        (portable / "config.toml").write_text(cfg_text, encoding="utf-8")
+        port_p = free_port()
+        proc = subprocess.Popen(
+            [str(portable / "lan-watch.exe"), "--port", str(port_p), "--no-icmp"],
+            cwd=str(portable / "elsewhere"),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            import requests as _rq
+            base = f"http://127.0.0.1:{port_p}"
+            for _ in range(80):
+                try:
+                    if _rq.get(base + "/", timeout=0.6).status_code == 200:
+                        break
+                except Exception:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("便携启动未就绪")
+            pc = Client(base)
+            pc.ensure_admin()
+            snap_p = pc.snapshot()
+            got = snap_p["config"]["subnets"]
+            data_dir_resolved = snap_p["config"]["data_dir"]
+            rep.check("换目录启动保留扫描网段",
+                      got == ["127.0.0.0/30"] and data_dir_resolved.startswith(str(portable)),
+                      "subnets 保留且 data_dir 锚定 exe 目录",
+                      f"subnets={got}, data_dir={data_dir_resolved}")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
 
         # 空状态引导：全新实例（无网段配置）
         empty_server = Server("features-empty", extra_args=["--no-icmp"])

@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
     about = "局域网 IP 在线状态统计与可视化工具"
 )]
 pub struct Cli {
-    /// 配置文件路径（不存在时自动生成默认配置）
-    #[arg(short, long, default_value = "config.toml")]
-    pub config: PathBuf,
+    /// 配置文件路径（不存在时自动生成默认配置；省略时使用 exe 同目录的 config.toml，
+    /// 避免从不同工作目录启动时读到另一份配置、造成「扫描网段丢失」的假象）
+    #[arg(short, long)]
+    pub config: Option<PathBuf>,
 
     /// 覆盖 Web 监听端口
     #[arg(short, long)]
@@ -591,10 +592,17 @@ impl ConfigPatch {
 
 /// 先写临时文件再原子替换。绝不回退原地直写：原地直写一旦中途失败会截断
 /// config.toml，导致扫描网段归零或启动解析失败。替换失败时保留原文件并报错。
+/// 写入前先把原文件复制为 `config.toml.bak`（尽力而为），即使极端情况损坏也可手工恢复。
 fn atomic_write(path: &Path, content: &str) -> anyhow::Result<()> {
     // 写盘前先完整解析，确保任何情况下都不会把损坏内容提交为配置。
     let _: Config = toml::from_str(content)
         .map_err(|err| anyhow::anyhow!("配置内容校验失败，已拒绝写入: {err}"))?;
+    if path.exists() {
+        let backup = path.with_extension("toml.bak");
+        if let Err(err) = fs::copy(path, &backup) {
+            tracing::warn!("配置备份失败（继续写入）: {err}");
+        }
+    }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -715,7 +723,7 @@ mod tests {
     #[test]
     fn cli_can_override_listen() {
         let cli = Cli {
-            config: PathBuf::from("config.toml"),
+            config: Some(PathBuf::from("config.toml")),
             port: None,
             listen: Some("0.0.0.0".into()),
             data_dir: None,
@@ -867,6 +875,39 @@ mod tests {
             ..Default::default()
         };
         assert!(patch.validate_bounds().is_err());
+    }
+
+    #[test]
+    fn config_survives_web_save_and_restart() {
+        // 复现「启动时丢失扫描网段」回归：Web 保存网段 → 重新 load_or_create 读取 → 必须保留
+        let path =
+            std::env::temp_dir().join(format!("lan-watch-restart-{}.toml", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut cfg = Config::load_or_create(&path).unwrap();
+        cfg.subnets = vec!["192.168.1.0/24".into(), "10.10.10.0/24".into()];
+        cfg.scan_interval_secs = 15;
+        cfg.validate().unwrap();
+        let patch = ConfigPatch {
+            subnets: Some(cfg.subnets.clone()),
+            scan_interval_secs: Some(15),
+            ..Default::default()
+        };
+        Config::save_patch_filtered(&path, &cfg, &patch, &[]).unwrap();
+        // 备份文件生成（极端损坏可手工恢复）
+        assert!(
+            path.with_extension("toml.bak").exists(),
+            "写回前应有 .bak 备份"
+        );
+        // 模拟重启：全新进程从同一文件读取
+        let reloaded = Config::load_or_create(&path).unwrap();
+        assert_eq!(reloaded.subnets, vec!["192.168.1.0/24", "10.10.10.0/24"]);
+        assert_eq!(reloaded.scan_interval_secs, 15);
+        // 备份 = 本次写入前的快照（默认模板），损坏时可手工回滚
+        let backup_text = fs::read_to_string(path.with_extension("toml.bak")).unwrap();
+        assert!(backup_text.contains("scan_interval_secs = 10"));
+        assert!(!backup_text.contains("scan_interval_secs = 15"));
+        fs::remove_file(&path).unwrap();
+        let _ = fs::remove_file(path.with_extension("toml.bak"));
     }
 
     #[test]

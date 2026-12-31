@@ -29,6 +29,12 @@ pub struct ScanInfo {
     pub icmp_available: bool,
     /// 本机网卡网段，仅作配置参考，不会自动启用。
     pub detected_subnets: Vec<String>,
+    /// 最近一轮扫描的通道命中统计：TCP 连接成功的 IP 数（诊断「全红」的关键指标）。
+    pub tcp_hits: usize,
+    /// 最近一轮读取到的系统 ARP 表条目数（MAC 补全能力指标）。
+    pub arp_entries: usize,
+    /// 最近一轮 ICMP 回复成功的 IP 数。
+    pub icmp_hits: usize,
 }
 
 /// 网格总览中的一个小格子：网段内每个 IP 都有槽位，包括尚未发现的 IP。
@@ -149,6 +155,9 @@ impl Monitor {
                 last_scan_at: 0,
                 icmp_available: false,
                 detected_subnets: detect_subnets(),
+                tcp_hits: 0,
+                icmp_hits: 0,
+                arp_entries: 0,
             })),
             cycles: Arc::new(AtomicU64::new(0)),
             snapshot_gate: std::sync::Mutex::new(None),
@@ -383,6 +392,9 @@ impl Monitor {
             let mut ts = now_ms();
             let mut last_push = Instant::now() - Duration::from_millis(500);
             let mut write_failed = false;
+            // 通道命中统计：诊断「配置后全红」——TCP/ICMP 全未命中时给出建议。
+            let mut tcp_hits = 0usize;
+            let mut icmp_hits = 0usize;
 
             let mut chunks = Box::pin(futures::stream::iter(first_chunks).chain(
                 futures::stream::unfold(chunk_rx, |mut rx| async move {
@@ -390,6 +402,13 @@ impl Monitor {
                 }),
             ));
             while let Some(chunk) = chunks.next().await {
+                for result in &chunk {
+                    match result.method {
+                        "tcp" => tcp_hits += 1,
+                        "icmp" => icmp_hits += 1,
+                        _ => {}
+                    }
+                }
                 match self
                     .apply_chunk(
                         &prober,
@@ -521,6 +540,9 @@ impl Monitor {
                 info.duration_ms = duration;
                 info.cycles = cycle;
                 info.last_scan_at = ts;
+                info.tcp_hits = tcp_hits;
+                info.icmp_hits = icmp_hits;
+                info.arp_entries = arp.len();
             }
             self.cycles.store(cycle, Ordering::Relaxed);
 

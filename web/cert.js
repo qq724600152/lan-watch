@@ -63,7 +63,15 @@
             <label>将到期阈值（天）<input type="number" id="cert-warn" min="1" max="365"></label>
             <label>紧急阈值（天）<input type="number" id="cert-critical" min="1" max="365"></label>
           </div>
-          <button type="button" class="btn" id="cert-check-all">立即检查全部</button>
+          <div class="form-row">
+            <label>自动复检间隔（分钟）<input type="number" id="cert-interval" min="5" max="10080"></label>
+            <button type="button" class="btn" id="cert-check-all">立即检查全部</button>
+          </div>
+          <div class="form-row">
+            <label>导入目标（JSON 或每行一个）<input type="file" id="cert-import" accept=".json,.txt" hidden></label>
+            <button type="button" class="btn" id="cert-import-btn">导入目标</button>
+            <button type="button" class="btn" id="cert-export">导出目标</button>
+          </div>
         </form>
         <div class="audit-list" id="cert-list"></div>
         <p class="form-msg" id="cert-msg"></p>
@@ -105,6 +113,10 @@
       } catch (err) { notify(err.message, true); }
     });
     $('cert-check-all').addEventListener('click', async () => {
+      const btn = $('cert-check-all');
+      const original = btn.textContent;
+      btn.textContent = '检查中…';
+      btn.disabled = true;
       try {
         const res = await fetch('/api/certs/check', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
@@ -112,22 +124,73 @@
         const result = await res.json();
         if (!res.ok) throw new Error(result.error || '触发失败');
         notify(result.message || '已触发');
-        setTimeout(() => { load(); }, 3000);
-        if (onChange) onChange();
+        // 全量检查为异步轮次：稍候刷新两次以呈现最新结果
+        setTimeout(() => load(), 3000);
+        setTimeout(() => { load(); if (onChange) onChange(); }, 8000);
       } catch (err) { notify(err.message, true); }
+      finally {
+        btn.textContent = original;
+        btn.disabled = false;
+      }
     });
     $('cert-form').addEventListener('change', () => {
       const warn = Number($('cert-warn').value);
       const critical = Number($('cert-critical').value);
-      if (!warn || !critical) return;
+      const interval = Number($('cert-interval').value);
+      const patch = {};
+      if (warn && critical) { patch.cert_warn_days = warn; patch.cert_critical_days = critical; }
+      if (interval) patch.cert_check_interval_secs = interval * 60;
+      if (!Object.keys(patch).length) return;
       fetch('/api/config', {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cert_warn_days: warn, cert_critical_days: critical }),
-      }).then((res) => { if (res.ok) notify('告警阈值已保存并即时生效'); });
+        body: JSON.stringify(patch),
+      }).then((res) => { if (res.ok) notify('证书监测参数已保存并即时生效'); });
+    });
+    $('cert-import-btn').addEventListener('click', () => $('cert-import').click());
+    $('cert-import').addEventListener('change', async (event) => {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        let list;
+        try {
+          const parsed = JSON.parse(text);
+          list = Array.isArray(parsed) ? parsed : parsed.targets || [];
+        } catch (_) {
+          list = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        }
+        if (!Array.isArray(list) || !list.length) throw new Error('文件中没有可用目标');
+        const merged = [...new Set([...items.map((r) => `${r.host}:${r.port}`),
+          ...list.map((s) => String(s).trim()).filter(Boolean)])];
+        const res = await fetch('/api/certs', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targets: merged }),
+        });
+        const result = await res.json();
+        if (!res.ok) throw new Error(result.error || '导入失败');
+        notify(result.message || '已导入');
+        await load();
+        if (onChange) onChange();
+      } catch (err) { notify(err.message, true); }
+      finally { event.target.value = ''; }
+    });
+    $('cert-export').addEventListener('click', () => {
+      const blob = new Blob(
+        [JSON.stringify({ targets: items.map((r) => `${r.host}:${r.port}`) }, null, 2)],
+        { type: 'application/json' },
+      );
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'lan-watch-cert-targets.json';
+      a.click();
+      URL.revokeObjectURL(a.href);
     });
     $('cert-list').addEventListener('click', async (event) => {
       const check = event.target.closest('button[data-host]');
       if (check) {
+        const original = check.textContent;
+        check.textContent = '检查中…';
+        check.disabled = true;
         try {
           const res = await fetch('/api/certs/check', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -135,10 +198,15 @@
           });
           const result = await res.json();
           if (!res.ok) throw new Error(result.error || '检查失败');
-          notify(`已更新 ${check.dataset.host}:${check.dataset.port}`);
+          const s = result.status || {};
+          notify(`${check.dataset.host}:${check.dataset.port} 已更新：${s.severity === 'error' ? (s.error || '失败') : `剩余 ${s.days_left} 天`}`);
           await load();
           if (onChange) onChange();
         } catch (err) { notify(err.message, true); }
+        finally {
+          check.textContent = original;
+          check.disabled = false;
+        }
         return;
       }
       const del = event.target.closest('button[data-remove]');
@@ -190,6 +258,7 @@
       if (data.thresholds) {
         $('cert-warn').value = data.thresholds.warn;
         $('cert-critical').value = data.thresholds.critical;
+        $('cert-interval').value = Math.max(5, Math.round((data.thresholds.interval_secs || 21_600) / 60));
       }
     }
     items = data.statuses || [];
