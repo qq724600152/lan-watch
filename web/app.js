@@ -471,6 +471,7 @@
         ? `<b class="label-name">${esc(d.note)}</b>${d.binding_warning ? '<span class="binding-flag">⚠ 绑定不符</span>' : ''}`
         : (d.binding_warning ? '<span class="binding-flag">⚠ 绑定不符</span>' : '--');
       case 'hostname': return esc(d.hostname || '--');
+      case 'vendor': return esc(d.vendor || '--');
       case 'status': return `<span class="status ${d.online ? 'on' : 'off'}">${d.online ? '在线' : '离线'}</span>`;
       case 'latency': return esc(fmtLatency(d.latency_ms));
       case 'method': return esc(({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[d.method] || '--');
@@ -497,7 +498,7 @@
     const rows = devices.filter((device) => {
       if (status !== 'all' && (status === 'online') !== device.online) return false;
       if (!keyword) return true;
-      return [device.ip, device.mac, device.hostname, device.note].some((v) => String(v || '').toLowerCase().includes(keyword));
+      return [device.ip, device.mac, device.hostname, device.note, device.vendor].some((v) => String(v || '').toLowerCase().includes(keyword));
     });
     const cmpVal = (d, key) => {
       switch (key) {
@@ -505,6 +506,7 @@
         case 'mac': return d.mac || '';
         case 'note': return d.note || '';
         case 'hostname': return d.hostname || '';
+        case 'vendor': return d.vendor || '';
         case 'status': return d.online ? 1 : 0;
         case 'latency': return num(d.latency_ms, -1);
         case 'method': return d.method || '';
@@ -527,13 +529,13 @@
     lastTableData = data;
     if (body.hidden) return;
     const tbody = $('device-tbody');
-    const keys = ['ip', 'mac', 'note', 'hostname', 'status', 'latency', 'method', 'uptime', 'availability', 'sessions', 'last_seen'];
+    const keys = ['ip', 'mac', 'note', 'hostname', 'vendor', 'status', 'latency', 'method', 'uptime', 'availability', 'sessions', 'last_seen'];
     if (!rows.length) {
       tableRows.clear();
       tbody.replaceChildren();
       const empty = document.createElement('tr');
       empty.dataset.empty = '1';
-      empty.innerHTML = '<td colspan="11" class="table-empty">没有匹配的设备</td>';
+      empty.innerHTML = '<td colspan="12" class="table-empty">没有匹配的设备</td>';
       tbody.appendChild(empty);
       return;
     }
@@ -568,8 +570,9 @@
   }
 
   function gridTooltipHtml(slot, domain) {
-    const status = !slot.discovered ? '未发现' : slot.online ? '在线' : '离线';
-    const statusCls = !slot.discovered ? 'muted' : slot.online ? 'green' : 'red';
+    const arpOnly = slot.online && slot.method === 'arp';
+    const status = !slot.discovered ? '未发现' : arpOnly ? 'ARP 在线' : slot.online ? '在线' : '离线';
+    const statusCls = !slot.discovered ? 'muted' : arpOnly ? 'orange' : slot.online ? 'green' : 'red';
     const method = ({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[slot.method] || '--';
     const device = (snapshot?.devices || []).find((d) => d.ip === slot.ip);
     const recent = (snapshot?.recent_events || [])
@@ -589,6 +592,8 @@
       ${slot.binding_warning ? `<div class="row"><span>绑定提示</span><b class="binding-flag">⚠ ${esc(slot.binding_warning)}</b></div>` : ''}
       <div class="row"><span>近期标记</span><b>${activity}</b></div>
       <div class="row"><span>主机名</span><b>${esc(slot.hostname || '--')}</b></div>
+      ${slot.vendor ? `<div class="row"><span>厂商</span><b>${esc(slot.vendor)}</b></div>` : ''}
+      ${arpOnly ? '<div class="row"><span>判定说明</span><b class="orange">仅主动 ARP 回复判在线（ICMP/TCP 未命中），置信度较低</b></div>' : ''}
       ${slot.note
         ? `<div class="row"><span>备注</span><b class="cyan">${esc(slot.note)}</b></div>`
         : `<div class="row"><span>MAC</span><b>${esc(slot.mac || '--')} ${accessBadgeHtml(slot.mac)}</b></div>
@@ -688,7 +693,9 @@
         slots.forEach((slot, i) => {
           const key = `${domain.name}\0${slot.ip}`;
           activeKeys.add(key);
-          const state = !slot.discovered ? 'undiscovered' : slot.online ? 'online' : 'offline';
+          const state = !slot.discovered ? 'undiscovered'
+            : slot.online && slot.method === 'arp' ? 'arp'
+            : slot.online ? 'online' : 'offline';
           const method = slot.online && ['icmp', 'tcp', 'arp'].includes(slot.method)
             ? slot.method : 'none';
           // 三个维度各自一条竖条，互不覆盖：状态 / 探测方式 / 近期活动。
@@ -773,6 +780,7 @@
   function render(data) {
     if (!data || !data.stats) return;
     rawSnapshot = data;
+    syncSetupGuide(data);
     updateDomainOptions(data);
     snapshot = domainData(data);
     renderKpis(snapshot);
@@ -795,6 +803,39 @@
         closeOverlay('detail-overlay');
       }
     }
+  }
+
+  // 未配置扫描网段时的三步引导卡：展示本机网卡段供参考，配置后自动隐藏。
+  let guideSig = '';
+  function syncSetupGuide(data) {
+    const guide = $('setup-guide');
+    if (!guide) return;
+    const subnets = data.config?.subnets || [];
+    const empty = subnets.length === 0;
+    if (guide.hidden !== !empty) guide.hidden = !empty;
+    if (!empty) return;
+    const detected = data.scan?.detected_subnets || [];
+    const sig = detected.join('|');
+    if (sig === guideSig) return;
+    guideSig = sig;
+    const box = $('guide-subnets');
+    box.replaceChildren(...(detected.length
+      ? detected.map((cidr) => {
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = 'guide-chip';
+          chip.textContent = cidr;
+          chip.title = '点击复制该网段';
+          chip.addEventListener('click', () => {
+            navigator.clipboard?.writeText(cidr);
+            showToast(`已复制 ${cidr}`);
+          });
+          return chip;
+        })
+      : [Object.assign(document.createElement('span'), {
+          className: 'guide-chip muted',
+          textContent: '未检测到本机网卡网段，请手动填写',
+        })]));
   }
 
   // 同一帧内的多路推送（WS + 轮询 + 配置补拉）合并为一次渲染，
@@ -1277,6 +1318,9 @@
       <div><span>上线次数 / 最近延迟</span><b>${esc(num(device.sessions))} / ${esc(fmtLatency(device.latency_ms))}</b></div>`;
     const accessInfo = accessInfoForMac(device.mac);
     const extra = [
+      device.vendor ? `厂商：<b>${esc(device.vendor)}</b>` : null,
+      device.plan_status && device.plan_status !== 'unplanned'
+        ? `规划状态：<b>${esc({ assigned: '已分配', reserved: '保留', disabled: '禁用' }[device.plan_status] || device.plan_status)}</b>` : null,
       device.method ? `探测方式：<b>${esc(({ icmp: 'ICMP', tcp: 'TCP', arp: '主动 ARP' })[device.method] || device.method)}</b>` : null,
       accessInfo ? `接入类型：<b>${esc(ACCESS_LABELS[accessInfo.kind] || accessInfo.kind)}</b>（${esc(accessInfo.reason)}）` : null,
       device.open_ports?.length ? `开放端口：<b>${esc(device.open_ports.join(', '))}</b>` : null,

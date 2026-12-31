@@ -52,11 +52,15 @@ pub struct DeviceDto {
     pub method: Option<String>,
     pub open_ports: Vec<u16>,
     pub service_info: Option<String>,
+    /// 按 OUI 前缀识别的厂商（内置常见平台表 + 数据目录 oui.csv 扩展）。
+    pub vendor: Option<String>,
     pub probes: u32,
     pub hits: u32,
     pub availability: f64,
     /// 用户为 IP 配置的备注（名字）；有备注时前端优先展示备注而非 MAC。
     pub note: String,
+    /// 规划状态：unplanned / assigned / reserved / disabled（来自 ip_labels，未配置为 unplanned）。
+    pub plan_status: String,
     /// 设备表实际探测到的 MAC（不随备注覆盖，用于展示绑定不符）。
     pub observed_mac: Option<String>,
     /// IP↔MAC 绑定不符时的明确告警原因，正常为 None。
@@ -600,6 +604,19 @@ impl Store {
         Ok(())
     }
 
+    /// 数据库中已登记的全部设备 IP，用于「新设备接入」通知的启动基线。
+    pub fn all_device_ips(&self) -> anyhow::Result<HashSet<String>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("数据库锁被占用"))?;
+        let mut stmt = conn.prepare("SELECT ip FROM devices")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(rows)
+    }
+
     /// 当前被判定为在线的所有 IP；用于快速复核失联设备与清理脱离扫描范围的在线会话。
     pub fn online_ips(&self) -> anyhow::Result<HashSet<String>> {
         let conn = self
@@ -945,6 +962,10 @@ impl Store {
                 method: row.get(10)?,
                 open_ports,
                 service_info: row.get(12)?,
+                vendor: row
+                    .get::<_, Option<String>>(1)?
+                    .as_deref()
+                    .and_then(crate::oui::lookup),
                 probes: probes as u32,
                 hits: hits as u32,
                 availability: if probes > 0 {
@@ -954,6 +975,7 @@ impl Store {
                 },
                 observed_mac: row.get(1)?,
                 note: String::new(),
+                plan_status: "unplanned".into(),
                 binding_warning: None,
             })
         })?;
@@ -966,6 +988,7 @@ impl Store {
         for device in &mut devices {
             if let Some(label) = labels.get(&device.ip) {
                 device.note = label.note.clone();
+                device.plan_status = label.status.clone();
                 if let Some(mac) = &label.mac {
                     device.mac = Some(mac.clone());
                 }

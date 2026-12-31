@@ -106,6 +106,12 @@ offline_check_secs = 2
 # mDNS / NetBIOS 主机名与 TCP 命中端口明细，不阻塞主扫描周期。
 enable_service_probe = true
 
+# 新设备接入通知 Webhook（可选）。留空 = 关闭；填写 http:// 或 https:// 地址后，
+# 每个进程生命周期内首次出现的设备会异步 POST 一条 JSON：
+#   {"event":"new_device","ip":"192.168.1.23","mac":"AA:BB:CC:DD:EE:FF","ts":1730000000000}
+# 适合接入 IM 机器人 / 自建提醒服务；通知失败只记日志，不影响扫描。
+notify_webhook_url = ""
+
 # 连续失败多少轮才判定离线。抗抖动：值越大越不容易因偶发丢包误报离线；
 # 例如间隔 10 秒 + 阈值 3 = 约 30 秒持续失联才记为离线。
 # 注意：坐席占用图的时间精度也受此阈值影响。

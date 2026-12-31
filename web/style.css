@@ -65,6 +65,17 @@ body {
 .q-long_online { color: var(--green); } .q-occasional { color: var(--violet); }
 .q-abnormal { color: var(--amber); } .q-long_offline { color: var(--muted); }
 .table-empty { text-align: center; color: var(--muted); padding: 30px; }
+/* 未配置网段时的三步引导卡 */
+.setup-guide h2 { margin: 0 0 10px; font-size: 16px; }
+.guide-steps { margin: 0 0 10px; padding-left: 20px; color: var(--text); font-size: 13px; line-height: 1.9; }
+.guide-hint { color: var(--muted); font-size: 12px; margin: 0 0 10px; }
+.guide-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.guide-chip {
+  background: #131c31; border: 1px solid var(--line); color: var(--cyan); border-radius: 999px;
+  padding: 5px 12px; font-size: 12px; cursor: pointer; font-family: ui-monospace, Consolas, monospace;
+}
+.guide-chip:hover { border-color: var(--cyan); }
+.guide-chip.muted { color: var(--muted); cursor: default; }
 
 .grid-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-bottom: 18px; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; min-width: 0; }
@@ -239,8 +250,11 @@ code { background: rgba(255,255,255,.06); padding: 1px 5px; border-radius: 4px; 
 .bar-method, .bar-activity { flex: 1; }
 /* 三条竖条各表达一个维度，颜色彼此独立，绝不使用 !important 互相覆盖 */
 .bar-state.online { background: #2fe0a6; }
+/* 仅凭主动 ARP 回复判在线：琥珀黄态，置信度低于 ICMP/TCP 绿态 */
+.bar-state.arp { background: #ffbe5c; }
 .bar-state.offline { background: #8f3543; }
 .bar-state.undiscovered { background: #232e46; }
+.slot.arp { box-shadow: inset 0 0 0 1px rgba(255, 190, 92, .55); }
 .bar-method.icmp { background: #1e9c73; }
 .bar-method.tcp { background: #40c9ff; }
 .bar-method.arp { background: #b388ff; }

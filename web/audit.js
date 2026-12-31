@@ -71,6 +71,8 @@
           <button type="button" class="btn" data-batch="set_status" data-status="reserved">标记保留</button>
           <button type="button" class="btn" data-batch="set_status" data-status="disabled">标记禁用</button>
           <button type="button" class="btn" data-batch="delete">删除备注</button>
+          <a class="btn" href="/api/export/audit?format=csv" title="下载差异整改清单（CSV）">导出 CSV</a>
+          <a class="btn" href="/api/export/audit?format=json">导出 JSON</a>
         </div>
         <div class="audit-list" id="audit-list"></div>
         <p class="form-msg" id="audit-msg"></p>

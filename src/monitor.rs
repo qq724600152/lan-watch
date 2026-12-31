@@ -14,8 +14,8 @@ use futures::StreamExt;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock, Semaphore, broadcast, mpsc};
 
@@ -38,6 +38,10 @@ pub struct IpSlotDto {
     pub discovered: bool,
     pub online: bool,
     pub method: Option<String>,
+    /// OUI 厂商（内置常见平台表 + 数据目录 oui.csv 扩展）。
+    pub vendor: Option<String>,
+    /// 在线判定仅来自主动 ARP（ICMP/TCP 均未命中）：置信度低于绿态，格子显示黄态。
+    pub arp_only: bool,
     pub latency_ms: Option<f64>,
     pub hostname: Option<String>,
     pub mac: Option<String>,
@@ -114,6 +118,8 @@ pub struct Monitor {
     snapshot_dirty: AtomicBool,
     /// 后台服务指纹/主机名探查任务的全局并发上限，防止任务与 FD 无界累积。
     enrich_gate: Arc<Semaphore>,
+    /// 进程生命周期内已见过的设备 IP 基线：首次出现的新设备触发 Webhook 通知。
+    known_devices: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Monitor {
@@ -145,6 +151,7 @@ impl Monitor {
             snapshot_gate: std::sync::Mutex::new(None),
             snapshot_dirty: AtomicBool::new(false),
             enrich_gate: Arc::new(Semaphore::new(16)),
+            known_devices: Arc::new(Mutex::new(store.all_device_ips().unwrap_or_default())),
             maintenance: Arc::new(RwLock::new(MaintenanceDto {
                 retention_days: crate::config::Config::default().history_retention_days,
                 last_prune: None,
@@ -463,6 +470,7 @@ impl Monitor {
             let ts = now_ms();
             self.broadcast_snapshot().await;
             if !events.is_empty() {
+                self.notify_new_devices(&events, &arp);
                 let _ = self.tx.send(WsMessage::Events { data: events });
             }
 
@@ -621,6 +629,77 @@ impl Monitor {
             self.broadcast_snapshot().await;
         }
         Ok(())
+    }
+
+    /// 新设备接入 Webhook 通知：仅对进程生命周期内首次出现的 IP 触发一次，
+    /// POST JSON 到 `notify_webhook_url`（未配置时跳过）；失败仅记日志不影响扫描。
+    fn notify_new_devices(&self, events: &[EventDto], arp: &HashMap<IpAddr, String>) {
+        let online: Vec<&EventDto> = events.iter().filter(|e| e.kind == "online").collect();
+        if online.is_empty() {
+            return;
+        }
+        let Ok(mut known) = self.known_devices.lock() else {
+            return;
+        };
+        let url = {
+            // 短暂读配置后立即释放，不在锁内做任何阻塞操作。
+            let cfg = self.config.try_read();
+            match cfg {
+                Ok(cfg) => cfg.notify_webhook_url.clone(),
+                Err(_) => return,
+            }
+        };
+        if url.is_empty() {
+            // 未配置通知时仅维护基线，避免 known 集合无限增长之外的行为。
+            for event in online {
+                known.insert(event.ip.clone());
+            }
+            return;
+        }
+        let mut payload = Vec::new();
+        for event in online {
+            if known.insert(event.ip.clone()) {
+                let mac = arp
+                    .get(
+                        &event
+                            .ip
+                            .parse::<IpAddr>()
+                            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+                    )
+                    .cloned();
+                payload.push(serde_json::json!({
+                    "event": "new_device",
+                    "ip": event.ip,
+                    "mac": mac,
+                    "ts": event.ts,
+                }));
+            }
+        }
+        drop(known);
+        if payload.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build();
+                for item in &payload {
+                    if let Err(err) = agent
+                        .post(&url)
+                        .set("Content-Type", "application/json")
+                        .set("User-Agent", "lan-watch/1.0")
+                        .send_json(item)
+                    {
+                        tracing::warn!("新设备 Webhook 通知失败: {err}");
+                    }
+                }
+            })
+            .await;
+            if let Err(err) = result {
+                tracing::warn!("新设备 Webhook 任务异常: {err}");
+            }
+        });
     }
 
     /// 并发对可疑失联 IP 做两次短超时复核；返回（确认失联, 复核成功）。
@@ -999,6 +1078,8 @@ impl Monitor {
                                 discovered: true,
                                 online: device.online,
                                 method: device.method.clone(),
+                                vendor: device.vendor.clone(),
+                                arp_only: device.online && device.method.as_deref() == Some("arp"),
                                 latency_ms: device.latency_ms,
                                 hostname: device.hostname.clone(),
                                 mac: device.mac.clone(),
@@ -1020,6 +1101,8 @@ impl Monitor {
                                     discovered: false,
                                     online: false,
                                     method: None,
+                                    vendor: None,
+                                    arp_only: false,
                                     latency_ms: None,
                                     hostname: None,
                                     mac: label.and_then(|item| item.mac.clone()),

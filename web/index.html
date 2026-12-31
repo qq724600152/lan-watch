@@ -48,6 +48,17 @@
       <div class="kpi"><div class="kpi-label">扫描耗时 / 周期</div><div class="kpi-value amber" id="kpi-duration">0ms</div><div class="kpi-sub">第 <span id="kpi-cycle">0</span> 轮 · <span id="kpi-interval">0</span>s 间隔</div></div>
     </section>
 
+    <section class="card setup-guide" id="setup-guide" hidden>
+      <h2>开始监控只需三步</h2>
+      <ol class="guide-steps">
+        <li>查看下方本机网卡网段，确认你要监控的局域网段（如 192.168.1.0/24）</li>
+        <li>点击右上角「参数设置」，把网段填入「扫描网段」并保存</li>
+        <li>保存后立即触发一轮扫描，网格与图表会实时填充</li>
+      </ol>
+      <p class="guide-hint">默认不自动扫描本机网卡的所有网段，避免误扫；也可直接编辑 config.toml 的 <code>subnets</code>。</p>
+      <div class="guide-chips" id="guide-subnets"></div>
+    </section>
+
     <section class="card grid-card">
       <div class="card-head grid-head">
         <div>
@@ -162,13 +173,15 @@
           <input id="search" type="search" placeholder="搜索 IP / MAC / 主机名" autocomplete="off">
           <select id="filter-status"><option value="all">全部状态</option><option value="online">仅在线</option><option value="offline">仅离线</option></select>
           <span class="count-chip" id="device-count">0 条</span>
+          <a class="btn" id="btn-export-csv" href="/api/export/devices?format=csv" title="下载当前设备清单（CSV，含厂商/规划状态）">导出 CSV</a>
+          <a class="btn" id="btn-export-json" href="/api/export/devices?format=json" title="下载当前设备清单（JSON）">导出 JSON</a>
           <button class="btn" id="btn-device-list" aria-expanded="false" aria-controls="device-list-body">展开清单</button>
         </div>
       </div>
       <div class="table-wrap" id="device-list-body" hidden>
         <table>
           <thead><tr>
-            <th data-sort="ip" tabindex="0" aria-sort="ascending" title="点击或按 Enter 排序">IP 地址</th><th data-sort="mac" tabindex="0" title="点击或按 Enter 排序">MAC 地址</th><th data-sort="note" tabindex="0" title="点击或按 Enter 排序">备注 / 绑定</th><th data-sort="hostname" tabindex="0" title="点击或按 Enter 排序">主机名</th><th data-sort="status" tabindex="0" title="点击或按 Enter 排序">状态</th>
+            <th data-sort="ip" tabindex="0" aria-sort="ascending" title="点击或按 Enter 排序">IP 地址</th><th data-sort="mac" tabindex="0" title="点击或按 Enter 排序">MAC 地址</th><th data-sort="note" tabindex="0" title="点击或按 Enter 排序">备注 / 绑定</th><th data-sort="hostname" tabindex="0" title="点击或按 Enter 排序">主机名</th><th data-sort="vendor" tabindex="0" title="点击或按 Enter 排序">厂商</th><th data-sort="status" tabindex="0" title="点击或按 Enter 排序">状态</th>
             <th data-sort="latency" tabindex="0" title="点击或按 Enter 排序">延迟</th><th data-sort="method" tabindex="0" title="点击或按 Enter 排序">探测方式</th><th data-sort="uptime" tabindex="0" title="点击或按 Enter 排序">累计在线</th><th data-sort="availability" tabindex="0" title="点击或按 Enter 排序">可用率</th><th data-sort="sessions" tabindex="0" title="点击或按 Enter 排序">上线次数</th><th data-sort="last_seen" tabindex="0" title="点击或按 Enter 排序">最近探测</th>
           </tr></thead>
           <tbody id="device-tbody"></tbody>

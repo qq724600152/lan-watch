@@ -22,6 +22,7 @@ import test_longevity
 import test_ui
 import test_system
 import test_audit
+import test_features
 
 SCENARIOS = {
     "probe": ("网络探测可靠性（254 / 510 / 1022，/24 / /23 / /22）", test_probe.run_scenario),
@@ -29,6 +30,7 @@ SCENARIOS = {
     "ui": ("真实浏览器 UI 响应速度与适配", test_ui.run_scenario),
     "system": ("系统整体可靠性、安全防黑与浸泡", test_system.run_scenario),
     "audit": ("IP 规划状态、差异审计、MAC 冲突与批量处理", test_audit.run_scenario),
+    "features": ("易用性增强：导出 / OUI / ARP 黄态 / Webhook / 引导", test_features.run_scenario),
 }
 
 

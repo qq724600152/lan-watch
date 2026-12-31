@@ -128,7 +128,9 @@ pub fn router(state: AppState) -> Router {
         .route("/labels", get(list_labels).put(upsert_label))
         .route("/labels/batch", post(batch_labels))
         .route("/labels/{ip}", delete(delete_label))
-        .route("/audit", get(audit));
+        .route("/audit", get(audit))
+        .route("/export/devices", get(export_devices))
+        .route("/export/audit", get(export_audit));
 
     let guarded = Router::new()
         .nest("/api", public_api.merge(api))
@@ -720,6 +722,193 @@ async fn audit(State(state): State<AppState>) -> ApiResult<Json<crate::store::Au
     Ok(Json(data))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ExportQuery {
+    pub format: Option<String>,
+}
+
+/// CSV 字段转义：包含逗号/引号/换行时加引号并双写引号；
+/// 以 `=+-@` 开头的字段加 `'` 前缀，防止 Excel 当公式执行（公式注入）。
+fn csv_field(value: &str) -> String {
+    let needs_quote =
+        value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r');
+    let guarded = if matches!(value.chars().next(), Some('=' | '+' | '-' | '@')) {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    };
+    if needs_quote {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
+fn csv_line(fields: &[String]) -> String {
+    fields
+        .iter()
+        .map(|f| csv_field(f))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn iso_time(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| ms.to_string())
+}
+
+fn export_response(
+    format: &str,
+    kind: &str,
+    body: String,
+    json_fallback: String,
+) -> Result<Response, ApiError> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    match format {
+        "csv" => Ok((
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    &format!("attachment; filename=\"lan-watch-{kind}-{stamp}.csv\"")[..],
+                ),
+            ],
+            format!("\u{feff}{body}"),
+        )
+            .into_response()),
+        "json" => Ok((
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    &format!("attachment; filename=\"lan-watch-{kind}-{stamp}.json\"")[..],
+                ),
+            ],
+            json_fallback,
+        )
+            .into_response()),
+        _ => Err(bad_request("format 仅支持 csv 或 json")),
+    }
+}
+
+async fn export_devices(
+    State(state): State<AppState>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let format = query.format.unwrap_or_else(|| "csv".into());
+    let store = state.monitor.store.clone();
+    let devices = tokio::task::spawn_blocking(move || store.list_devices())
+        .await
+        .map_err(|err| anyhow::anyhow!("设备导出任务失败: {err}"))??;
+    let header = [
+        "ip",
+        "online",
+        "mac",
+        "observed_mac",
+        "vendor",
+        "hostname",
+        "note",
+        "plan_status",
+        "first_seen",
+        "last_seen",
+        "total_online_ms",
+        "sessions",
+        "availability",
+        "latency_ms",
+        "method",
+        "open_ports",
+        "binding_warning",
+    ]
+    .join(",")
+    .to_string();
+    let rows: Vec<String> = devices
+        .iter()
+        .map(|d| {
+            csv_line(&[
+                d.ip.clone(),
+                d.online.to_string(),
+                d.mac.clone().unwrap_or_default(),
+                d.observed_mac.clone().unwrap_or_default(),
+                d.vendor.clone().unwrap_or_default(),
+                d.hostname.clone().unwrap_or_default(),
+                d.note.clone(),
+                d.plan_status.to_string(),
+                iso_time(d.first_seen),
+                iso_time(d.last_seen),
+                d.total_online_ms.to_string(),
+                d.sessions.to_string(),
+                format!("{:.4}", d.availability),
+                d.latency_ms.map(|v| format!("{v:.2}")).unwrap_or_default(),
+                d.method.clone().unwrap_or_default(),
+                d.open_ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                d.binding_warning.clone().unwrap_or_default(),
+            ])
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&devices)
+        .map_err(|err| anyhow::anyhow!("设备导出序列化失败: {err}"))?;
+    export_response(
+        &format,
+        "devices",
+        format!("{header}\n{}\n", rows.join("\n")),
+        json,
+    )
+}
+
+async fn export_audit(
+    State(state): State<AppState>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let format = query.format.unwrap_or_else(|| "csv".into());
+    let store = state.monitor.store.clone();
+    let audit = tokio::task::spawn_blocking(move || store.audit())
+        .await
+        .map_err(|err| anyhow::anyhow!("审计导出任务失败: {err}"))??;
+    let header = [
+        "ip",
+        "kind",
+        "severity",
+        "plan_status",
+        "label_mac",
+        "label_note",
+        "observed_mac",
+        "online",
+        "reason",
+    ]
+    .join(",")
+    .to_string();
+    let rows: Vec<String> = audit
+        .items
+        .iter()
+        .map(|item| {
+            csv_line(&[
+                item.ip.clone(),
+                item.kind.to_string(),
+                item.severity.to_string(),
+                item.plan_status.to_string(),
+                item.label_mac.clone().unwrap_or_default(),
+                item.label_note.clone(),
+                item.observed_mac.clone().unwrap_or_default(),
+                item.online.to_string(),
+                item.reason.clone(),
+            ])
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&audit)
+        .map_err(|err| anyhow::anyhow!("审计导出序列化失败: {err}"))?;
+    export_response(
+        &format,
+        "audit",
+        format!("{header}\n{}\n", rows.join("\n")),
+        json,
+    )
+}
+
 async fn batch_labels(
     State(state): State<AppState>,
     Json(payload): Json<BatchLabelPayload>,
@@ -884,4 +1073,26 @@ async fn send_text(socket: &mut WebSocket, message: &WsMessage) -> Result<(), ()
         .send(Message::Text(text.into()))
         .await
         .map_err(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_field_escapes_and_guards_formulas() {
+        assert_eq!(csv_field("192.168.1.10"), "192.168.1.10");
+        assert_eq!(csv_field("含,逗号"), "\"含,逗号\"");
+        assert_eq!(csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_field("line1\nline2"), "\"line1\nline2\"");
+        assert_eq!(csv_field("=cmd|'/c calc'"), "'=cmd|'/c calc'");
+        assert_eq!(csv_field("+1.5"), "'+1.5");
+    }
+
+    #[test]
+    fn export_rejects_unknown_format() {
+        // format 校验由 export_response 统一处理：非法值返回 400
+        let err = export_response("xlsx", "devices", String::new(), String::new()).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
 }

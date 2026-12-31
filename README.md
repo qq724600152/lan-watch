@@ -14,7 +14,11 @@
 - **IP 网格总览**：参考 Advanced IP Scanner / Angry IP Scanner / NetTools Pro 的网格视图，网段内每个 IP 一个小格子全部铺开。每格由三条独立竖条组成，互不覆盖：① 状态（绿=在线、红=离线、灰=未发现），② 探测方式（青绿=ICMP、蓝=TCP、紫=主动 ARP、暗=非在线），③ 近期标记（橙=刚离线 30 分钟内按离线判定起算、白=48 小时内 MAC/设备变化、暗=无）。双通道同时成功时固定优先 ICMP，避免绿/蓝每轮反转。支持 16/24/32 列或自适应、显示 IP 末位、高亮在线/离线/已发现；悬浮显示主机名、MAC、延迟、累计在线、可用率、上线次数与近期标记，点击打开历史时间线。
 - **坐席占用图 · IP 点阵四象图**：每个 IP 一个点，横轴为所选时段在线率（已知时间桶中在线的比例），上排为当前在线、下排为当前离线，以 80% 为界分成四象：右上长期在线、左上偶发在线、右下异常掉线、左下长期离线。支持近 30 分钟 / 1 小时 / 6 小时 / 24 小时 / 7 天范围与 5 分钟 ~ 1 小时粒度；一键快捷筛选全部 / 当前在线 / 当前离线 / 长期在线 / 异常掉线 / 偶发在线 / 长期离线；汇总在线/离线数量、完全在线与长期在线 IP、上下线变化、末桶状态。悬浮查看在线率、MAC/主机名、累计在线与最近状态，点击圆点打开该 IP 历史时间线。
 - **IP 占用变化 · 上屏大屏（`/wall`）**：独立大屏页面，从看板顶部「波动大屏」进入。以 **IP 小格子铺开**为核心单元（按域分组，绿=在线、红=离线、灰=未发现），每格显示 IP 末位、主机名/MAC 与「变动 xx 前」角标，并标注 `↑上线` / `↓掉线` / `MAC变` / `刚离线` / 较基准差异。支持时间轴**闪烁轮播**（×1/×3/×8/×20 倍速、播放/暂停、拖动定格、「上一变动 / 下一变动」跳转），轮播时状态翻转的格子高亮脉冲闪烁并联动底部变动快讯条；可选「与上一时间片 / 区间起点」对比基准及「仅突出变化」。支持 30 分钟 ~ 7 天范围与 5 / 15 / 30 / 60 分钟时间片、紧凑/标准/大格尺寸、跟随当前每 30 秒自动刷新、浏览器全屏（`F` 键）；悬浮格子可查看最近变动时间、MAC 变更明细、在线率与波动次数。
-- **IP 规划与差异审计**：「IP 规划」抽屉除静态 MAC 与备注外，可为每个 IP 设置规划状态（已分配 / 保留 / 禁用）；「规划审计」抽屉对照静态规划与实测结果，集中列出绑定不符、全局同 MAC 多 IP 冲突、禁用/保留 IP 违规在线、未规划在线、已规划未在线六类差异，勾选后可一键「按实测修正绑定」「纳入规划」「标记保留/禁用」「删除备注」批量处理。高危差异会注入设备 DTO，使对应格子橙红闪烁并在顶栏「规划审计」按钮显示告警数。
+- **IP 规划与差异审计**：「IP 规划」抽屉除静态 MAC 与备注外，可为每个 IP 设置规划状态（已分配 / 保留 / 禁用）；「规划审计」抽屉对照静态规划与实测结果，集中列出绑定不符、全局同 MAC 多 IP 冲突、禁用/保留 IP 违规在线、未规划在线、已规划未在线六类差异，勾选后可一键「按实测修正绑定」「纳入规划」「标记保留/禁用」「删除备注」批量处理，并可导出差异整改清单（CSV/JSON）。高危差异会注入设备 DTO，使对应格子橙红闪烁并在顶栏「规划审计」按钮显示告警数。
+- **厂商与置信度标注**：内置常见虚拟化/嵌入式平台 OUI 前缀表（VMware / Hyper-V / VirtualBox / QEMU / Xen / 树莓派等），可在数据目录放 `oui.csv`（`前缀或完整MAC,厂商` 每行一条）扩展覆盖；厂商显示在设备清单、悬浮与详情中。仅凭主动 ARP 回复判在线的设备显示琥珀黄态并在悬浮中说明置信度，避免与 ICMP/TCP 绿态混淆。
+- **CSV / JSON 导出**：设备清单与审计差异均可一键导出 CSV（带 BOM，Excel 直接打开；含引号/逗号/换行转义与公式注入防护）或 JSON；字段含 IP、MAC、实测 MAC、厂商、主机名、备注、规划状态、可用率、开放端口与绑定告警。
+- **新设备 Webhook 通知**：配置 `notify_webhook_url` 后，进程生命周期内每个首次出现的设备会异步 POST 一条 JSON（`{"event":"new_device","ip","mac","ts"}`，5 秒超时），适合接入 IM 机器人；重启后已入库设备作为基线不重复通知。
+- **空状态引导**：未配置扫描网段时主页显示三步引导卡，并列出本机网卡网段供一键复制；配置后自动隐藏。
 - **IP 使用区间 / MAC 历史**：每个 IP 的一段连续在线记为一条使用区间，记录 MAC、开始/结束时间与最近探测时间。长期在线只更新 `last_seen` 不重复写行，离线或 MAC 变化时闭合旧段并开新段；详情弹窗可查看该 IP 的全部使用区间。
 - **接入类型标注（LAN / 疑似 WiFi）**：按同一 MAC 合并重叠在线区间后，在所选滚动窗口（默认最近 24 小时，可切换 30 分钟 / 1 小时 / 24 小时 / 7 天）内统计在线率、上线次数与短会话次数。在线率 ≥90% 标注「LAN 接入」；未达 LAN 阈值且上线 ≥3 次或短会话（单次 <10 分钟）≥3 次标注「疑似 WiFi 接入」；其余标注「样本不足」。看板独立卡片、网格悬浮、设备清单与详情弹窗都会显示标注及判定依据（含窗口口径）。
 - **运行时调参**：Web 界面「参数设置」直接修改网段、排除 IP、超时、扫描间隔、并发、端口、离线阈值、历史保留天数等，即时生效并原地写回 `config.toml`（保留原有注释和示例）。修改「历史保留天数」会**立即触发一次清理**，无需等下一轮。
@@ -63,11 +67,11 @@ cargo build --release
 
 ## 飞牛 NAS（fnOS）FPK 安装包
 
-成品：`01-fnos-packaging/fpk/lan-watch-0.2.3-x86_64.fpk`（由官方 `fnpack 1.0.4` 打包，原生运行非 Docker）。
+成品：`01-fnos-packaging/fpk/lan-watch-0.2.4-x86_64.fpk`（由官方 `fnpack 1.0.4` 打包，原生运行非 Docker）。
 
 **安装与入口**
 
-- 飞牛应用中心 →「手动安装」选择 `.fpk`，或在 NAS 上执行 `appcenter-cli install-fpk lan-watch-0.2.3-x86_64.fpk`。
+- 飞牛应用中心 →「手动安装」选择 `.fpk`，或在 NAS 上执行 `appcenter-cli install-fpk lan-watch-0.2.4-x86_64.fpk`。
 - 桌面入口「LAN Watch 局域网在线监控」仅管理员可见（`allUsers = false`），以 `type=url` + 端口 `8787` 打开 `http://<NAS的IP>:8787`；图标为 64×64 / 256×256 PNG，入口图标随 NAS 的 HTTP/HTTPS 自适应。
 - 服务默认监听 `0.0.0.0:8787` 以便从 NAS 局域网访问；首次打开 Web 会引导创建管理员账号和密码（不清除既有监控数据），并需要一次性引导令牌（见应用日志 `lan-watch.log` 中的「首次安装引导令牌」或数据目录 `lan-watch-auth.setup.token`），之后新登录需验证，请设置强密码并在必要时用 NAS 防火墙限制来源 IP。如需本机独占，把配置目录的 `config.toml` 中 `listen` 改为 `127.0.0.1` 后重启。数据目录与 `config.toml` 权限被收紧为 `0700` / `0600`，日志超过 10MB 自动轮转。
 - 登录后在右上角「参数设置」填写要监控的 CIDR 网段，默认不扫描 NAS 网卡上的全部 IP。
@@ -94,6 +98,18 @@ cargo zigbuild --release --target x86_64-unknown-linux-gnu
 # 2. 用官方 fnpack 打包，自动校验 Cargo.toml 与 manifest 版本一致
 python .\01-fnos-packaging\build_fpk.py
 ```
+
+**多平台静态构建**（musl 全静态，无 glibc 版本依赖，NAS / 容器通用）：
+
+```powershell
+cargo zigbuild --release --target x86_64-unknown-linux-musl
+# 产物：target/x86_64-unknown-linux-musl/release/lan-watch（全静态，任意 Linux 可直接运行）
+```
+
+- 运行：`./lan-watch --config ./config.toml --data-dir ./data`，浏览器打开对应端口；无需安装任何依赖。
+- Docker：`--network host` + `cap_add: NET_RAW`（主动 ARP 与非特权 ICMP 需要）；否则自动降级为纯 TCP 探测。
+- 主动 ARP 仅 Linux 可用（AF_PACKET raw socket，需 root 或 `NET_RAW` capability）；Windows/macOS 自动降级为 ICMP/TCP，无需额外配置。
+- aarch64（树莓派 / ARM NAS）：rustc 会注入 `--fix-cortex-a53-843419` 链接参数，zig 不支持，需在 Linux 宿主或 CI 上用 `rust-lld` 构建：`cargo build --release --target aarch64-unknown-linux-musl`（`rustup target add aarch64-unknown-linux-musl` 后默认即用 rust-lld，产物全静态）。
 
 打包源在 `01-fnos-packaging/fnos-app/lan-watch/`（`manifest` / `health.json` / `cmd` / `config` / `wizard` / `app` / `ICON.PNG` / `ICON_256.PNG`）；`fnpack 1.0.4` 会生成 `checksum` 并打包除 `health.json` 外的全部规范项，`health.json` 预留给新版 `fnpack` 的健康检查。
 
@@ -125,6 +141,7 @@ python .\01-fnos-packaging\build_fpk.py
 | `history_retention_days` | `90` | 历史保留天数；Web 修改后立即清理 |
 | `trend_hours` | `72` | 趋势图展示时长 |
 | `arp_refresh_every` | `3` | 被动 ARP 缓存与主动 ARP 探测的刷新周期（轮），主动探测按此门控并逐帧限速 |
+| `notify_webhook_url` | `""`（关闭） | 新设备接入通知 Webhook；http/https 地址，长度 ≤ 512，Web「参数设置」可改 |
 | `log_level` | `info` | 日志级别 trace/debug/info/warn/error；可用环境变量 `RUST_LOG` 覆盖 |
 
 扫描目标上限为 65,536 个 IP，避免误配 `/8` 之类超大网段拖垮进程。各参数在启动时还会做范围钳制。Web「参数设置」写回时的数组上限：`subnets` ≤ 128 个网段、`exclude_ips` ≤ 4096 个 IP、`ports` ≤ 32 个端口，单项长度 ≤ 64 字符。`config.toml` 本身带有逐项注释和多网段、排除 IP、端口列表示例，Web 端保存配置只替换对应行，不会抹掉注释。
@@ -168,6 +185,8 @@ python .\01-fnos-packaging\build_fpk.py
 | GET | `/api/devices/{ip}/history?limit=500` | 单 IP 状态变更历史 |
 | GET | `/api/devices/{ip}/usage?limit=200` | 单 IP 的 MAC / 使用时间区间 |
 | GET | `/api/audit` | 规划与实测差异审计（含六类差异明细与汇总） |
+| GET | `/api/export/devices?format=csv|json` | 导出设备清单（CSV 带 BOM 与转义；JSON 为 DeviceDto 数组，含 vendor / plan_status） |
+| GET | `/api/export/audit?format=csv|json` | 导出审计差异整改清单 |
 | GET | `/api/labels` | 全部 IP 规划（含状态、备注、实测 MAC 与告警） |
 | PUT | `/api/labels` | 写入单条规划，body：`{"ip","mac?","note?","status?"}`，`status` ∈ `assigned` / `reserved` / `disabled`，省略时保留原值（新建默认 `assigned`） |
 | DELETE | `/api/labels/{ip}` | 删除该 IP 的规划与备注 |

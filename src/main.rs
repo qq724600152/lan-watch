@@ -5,6 +5,7 @@ mod config;
 mod enrich;
 mod monitor;
 mod net;
+mod oui;
 mod store;
 
 use api::AppState;
@@ -36,6 +37,12 @@ async fn main() -> anyhow::Result<()> {
 
     fs::create_dir_all(&cfg.data_dir)?;
     restrict_private_paths(&cli.config, &cfg.data_dir);
+    // 可选的 OUI 厂商扩展表：数据目录下 oui.csv（`前缀或完整MAC,厂商`）。
+    match oui::load_extra_file(&cfg.data_dir.join("oui.csv")) {
+        Ok(count) if count > 0 => tracing::info!("已加载 OUI 厂商扩展表 {count} 条"),
+        Ok(_) => {}
+        Err(err) => tracing::debug!("未加载 OUI 扩展表（可放 data_dir/oui.csv）: {err}"),
+    }
     // 单实例门闩：操作系统在进程退出（含崩溃）时自动释放，避免共享数据目录双活写库。
     let _instance_guard = instance_lock::acquire(&cfg.data_dir)?;
     let db_path = cfg.data_dir.join("lan-watch.db");

@@ -99,6 +99,9 @@ pub struct Config {
     /// 每轮扫描后保留多少条新事件推送给前端
     pub trend_hours: u32,
 
+    /// 新设备接入通知 Webhook（POST JSON）；留空关闭。
+    pub notify_webhook_url: String,
+
     pub log_level: String,
 }
 
@@ -133,6 +136,7 @@ impl Default for Config {
             history_retention_days: 90,
             arp_refresh_every: 3,
             trend_hours: 72,
+            notify_webhook_url: String::new(),
             log_level: "info".into(),
         }
     }
@@ -282,6 +286,7 @@ impl Config {
         "fast_offline_confirm",
         "offline_check_secs",
         "enable_service_probe",
+        "notify_webhook_url",
         "listen",
         "port",
         "data_dir",
@@ -323,6 +328,12 @@ impl Config {
             "fast_offline_confirm" => self.fast_offline_confirm.to_string(),
             "offline_check_secs" => self.offline_check_secs.to_string(),
             "enable_service_probe" => self.enable_service_probe.to_string(),
+            "notify_webhook_url" => format!(
+                "\"{}\"",
+                self.notify_webhook_url
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            ),
             _ => return None,
         })
     }
@@ -369,6 +380,17 @@ impl Config {
         self.wifi_min_online_events = self.wifi_min_online_events.clamp(1, 1000);
         self.short_session_secs = self.short_session_secs.clamp(30, 3600);
         self.wifi_min_short_sessions = self.wifi_min_short_sessions.clamp(1, 1000);
+        // Webhook 地址：留空关闭；启用时必须是 http/https 且长度受控。
+        self.notify_webhook_url = self.notify_webhook_url.trim().to_string();
+        if self.notify_webhook_url.len() > 512 {
+            anyhow::bail!("notify_webhook_url 长度不得超过 512");
+        }
+        if !self.notify_webhook_url.is_empty()
+            && !self.notify_webhook_url.starts_with("http://")
+            && !self.notify_webhook_url.starts_with("https://")
+        {
+            anyhow::bail!("notify_webhook_url 必须以 http:// 或 https:// 开头");
+        }
         self.ports.retain(|p| *p != 0);
         self.ports.sort_unstable();
         self.ports.dedup();
@@ -427,6 +449,7 @@ pub struct ConfigPatch {
     pub offline_threshold: Option<u32>,
     pub history_retention_days: Option<u32>,
     pub trend_hours: Option<u32>,
+    pub notify_webhook_url: Option<String>,
 }
 
 impl ConfigPatch {
@@ -492,6 +515,7 @@ impl ConfigPatch {
         maybe!(offline_threshold);
         maybe!(history_retention_days);
         maybe!(trend_hours);
+        maybe!(notify_webhook_url);
     }
 
     /// 本次请求实际包含了哪些字段（只写这些字段，避免覆盖用户手改内容）。
@@ -528,6 +552,7 @@ impl ConfigPatch {
         present!(offline_threshold);
         present!(history_retention_days);
         present!(trend_hours);
+        present!(notify_webhook_url);
         keys
     }
 }
@@ -810,6 +835,27 @@ mod tests {
             ..Default::default()
         };
         assert!(patch.validate_bounds().is_err());
+    }
+
+    #[test]
+    fn webhook_url_validation() {
+        let mut cfg = Config {
+            notify_webhook_url: "  ".into(),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.notify_webhook_url, "");
+        let mut cfg = Config {
+            notify_webhook_url: "ftp://example.com".into(),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err());
+        let mut cfg = Config {
+            notify_webhook_url: "https://example.com/hook".into(),
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.notify_webhook_url, "https://example.com/hook");
     }
 
     #[test]

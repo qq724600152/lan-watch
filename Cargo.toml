@@ -1,6 +1,6 @@
 [package]
 name = "lan-watch"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 
 [dependencies]
@@ -23,6 +23,7 @@ serde_json = "1.0.157"
 surge-ping = "0.9.1"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process"] }
 toml = "1.2.3"
+ureq = { version = "2.12", features = ["json"] }
 tower-http = { version = "0.7.1", features = ["cors"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

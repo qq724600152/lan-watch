@@ -147,7 +147,8 @@ fn interface_mac(name: &str) -> Option<[u8; 6]> {
     for (slot, byte) in req.ifr_name.iter_mut().zip(bytes) {
         *slot = *byte as libc::c_char;
     }
-    let rc = unsafe { libc::ioctl(fd, libc::SIOCGIFHWADDR, &mut req) };
+    // musl 与 glibc 的 Ioctl 宽度不同（c_int / c_ulong），`as _` 按签名自适应。
+    let rc = unsafe { libc::ioctl(fd, libc::SIOCGIFHWADDR as _, &mut req) };
     unsafe { libc::close(fd) };
     if rc != 0 {
         return None;
