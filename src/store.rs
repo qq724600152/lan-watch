@@ -106,6 +106,8 @@ pub struct DomainStatusDto {
     pub registrar: Option<String>,
     pub nameservers: Vec<String>,
     pub dns_provider: Option<String>,
+    /// 子域名回退到注册域查询时的实际查询名；无回退时为 None
+    pub queried_name: Option<String>,
     /// ok / warn / critical / expired / error / not_applicable / no_data
     pub severity: String,
     pub checked_at: i64,
@@ -509,6 +511,7 @@ impl Store {
                 registrar TEXT,
                 nameservers TEXT,
                 dns_provider TEXT,
+                queried_name TEXT,
                 checked_at INTEGER NOT NULL,
                 last_error TEXT,
                 last_error_at INTEGER,
@@ -547,6 +550,15 @@ impl Store {
                 "ALTER TABLE ip_labels ADD COLUMN status TEXT NOT NULL DEFAULT 'assigned'",
                 [],
             )?;
+        }
+        // 域名状态表新增 queried_name（子域名回退到注册域时标注实际查询名）
+        let domain_cols = {
+            let mut stmt = conn.prepare("PRAGMA table_info(domain_status)")?;
+            stmt.query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !domain_cols.iter().any(|name| name == "queried_name") {
+            conn.execute("ALTER TABLE domain_status ADD COLUMN queried_name TEXT", [])?;
         }
         let max_ts: i64 = conn
             .query_row(
@@ -1319,14 +1331,15 @@ impl Store {
         if info.ok {
             conn.execute(
                 "INSERT INTO domain_status (host, ok, source, expiration, days_left, statuses, \
-                 registrar, nameservers, dns_provider, checked_at, last_error, last_error_at, error_count) \
-                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, 0) \
+                 registrar, nameservers, dns_provider, queried_name, checked_at, last_error, \
+                 last_error_at, error_count) \
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, NULL, 0) \
                  ON CONFLICT(host) DO UPDATE SET ok = 1, source = excluded.source, \
                  expiration = excluded.expiration, days_left = excluded.days_left, \
                  statuses = excluded.statuses, registrar = excluded.registrar, \
                  nameservers = excluded.nameservers, dns_provider = excluded.dns_provider, \
-                 checked_at = excluded.checked_at, last_error = NULL, last_error_at = NULL, \
-                 error_count = 0",
+                 queried_name = excluded.queried_name, checked_at = excluded.checked_at, \
+                 last_error = NULL, last_error_at = NULL, error_count = 0",
                 params![
                     host,
                     info.source,
@@ -1336,6 +1349,7 @@ impl Store {
                     info.registrar,
                     serde_json::to_string(&info.nameservers)?,
                     info.dns_provider,
+                    info.queried_name,
                     now,
                 ],
             )?;
@@ -1343,8 +1357,9 @@ impl Store {
             let error = info.error.clone().unwrap_or_default();
             conn.execute(
                 "INSERT INTO domain_status (host, ok, source, expiration, days_left, statuses, \
-                 registrar, nameservers, dns_provider, checked_at, last_error, last_error_at, error_count) \
-                 VALUES (?1, 0, ?2, NULL, NULL, '[]', NULL, '[]', NULL, ?3, ?4, ?3, 1) \
+                 registrar, nameservers, dns_provider, queried_name, checked_at, last_error, \
+                 last_error_at, error_count) \
+                 VALUES (?1, 0, ?2, NULL, NULL, '[]', NULL, '[]', NULL, NULL, ?3, ?4, ?3, 1) \
                  ON CONFLICT(host) DO UPDATE SET ok = 0, last_error = excluded.last_error, \
                  last_error_at = excluded.last_error_at, \
                  error_count = domain_status.error_count + 1",
@@ -1368,7 +1383,8 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT t.host, COALESCE(d.ok, 1), COALESCE(d.source, 'not_applicable'), \
              d.expiration, d.days_left, d.statuses, d.registrar, d.nameservers, d.dns_provider, \
-             COALESCE(d.checked_at, 0), d.last_error, d.last_error_at, COALESCE(d.error_count, 0) \
+             d.queried_name, COALESCE(d.checked_at, 0), d.last_error, d.last_error_at, \
+             COALESCE(d.error_count, 0) \
              FROM cert_targets t \
              LEFT JOIN domain_status d ON d.host = t.host \
              ORDER BY t.host",
@@ -1385,10 +1401,11 @@ impl Store {
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
-                    row.get::<_, i64>(9)?,
-                    row.get::<_, Option<String>>(10)?,
-                    row.get::<_, Option<i64>>(11)?,
-                    row.get::<_, i64>(12)?,
+                    row.get::<_, Option<String>>(9)?,
+                    row.get::<_, i64>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
+                    row.get::<_, i64>(13)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1403,6 +1420,7 @@ impl Store {
             registrar,
             nameservers,
             provider,
+            queried_name,
             checked_at,
             last_error,
             last_error_at,
@@ -1441,6 +1459,7 @@ impl Store {
                 registrar,
                 nameservers: ns_list,
                 dns_provider: provider,
+                queried_name,
                 severity,
                 checked_at,
                 last_error,

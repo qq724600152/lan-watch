@@ -259,6 +259,7 @@ fn query_blocking(
         registrar,
         nameservers,
         dns_provider,
+        queried_name: None,
     })
 }
 

@@ -460,7 +460,8 @@ def run_scenario(quick: bool = False) -> Report:
         real_server = Server("certs-real")
         real_browser = None
         real_console: list[str] = []
-        real_domains = ["cloudflare.com", "github.com", "example.com", "google.com"]
+        real_domains = ["cloudflare.com", "github.com", "example.com", "google.com",
+                        "www.dzb8.com"]
         try:
             real_server.start()
             real_client = Client(real_server.url)
@@ -481,11 +482,11 @@ def run_scenario(quick: bool = False) -> Report:
                        and rmap[h]["severity"] in ("ok", "warn") for h in real_domains):
                     break
                 time.sleep(1.0)
-            rep.check("真实 RDAP 全部成功", len(rmap) == 4
+            rep.check("真实 RDAP 全部成功", len(rmap) == 5
                       and all(rmap[h]["ok"] and rmap[h]["source"] == "rdap"
                               and rmap[h]["severity"] in ("ok", "warn")
                               for h in real_domains),
-                      "4 域名 RDAP 数据源=rdap 且到期正常",
+                      "5 域名 RDAP 数据源=rdap 且到期正常（含子域回退）",
                       str({h: (rmap[h]["severity"], rmap[h]["days_left"]) for h in real_domains}))
 
             for host in real_domains:
@@ -510,6 +511,14 @@ def run_scenario(quick: bool = False) -> Report:
                               for ns in rmap["google.com"]["nameservers"]),
                       "provider=None 且 NS 为 google.com 自宿主",
                       f'provider={rmap["google.com"]["dns_provider"]}, ns={rmap["google.com"]["nameservers"][:2]}')
+            rep.check("子域名回退到注册域 www.dzb8.com",
+                      rmap["www.dzb8.com"]["ok"]
+                      and rmap["www.dzb8.com"].get("queried_name") == "dzb8.com"
+                      and rmap["www.dzb8.com"]["severity"] in ("ok", "warn"),
+                      "queried_name=dzb8.com 且数据正常",
+                      f'severity={rmap["www.dzb8.com"]["severity"]}, '
+                      f'queried={rmap["www.dzb8.com"].get("queried_name")}, '
+                      f'剩余={rmap["www.dzb8.com"]["days_left"]}天')
 
             # 真实 TLS 证书：cloudflare/github/example 可达（验证真实证书信息）；
             # google.com 被墙必然超时 → 验证「检查失败原因在 UI 可见」的错误路径；

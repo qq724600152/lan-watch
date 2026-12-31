@@ -36,6 +36,8 @@ pub struct DomainInfo {
     pub nameservers: Vec<String>,
     /// 按 NS 后缀识别的 DNS 服务商；无法识别时为 None（绝不猜测）
     pub dns_provider: Option<String>,
+    /// 实际用于注册数据查询的名称（子域名会回退到注册域；非子域时与 host 相同）
+    pub queried_name: Option<String>,
 }
 
 impl DomainInfo {
@@ -50,7 +52,14 @@ impl DomainInfo {
             registrar: None,
             nameservers: Vec::new(),
             dns_provider: None,
+            queried_name: None,
         }
+    }
+
+    /// 标注实际查询的注册域名称（供 UI 展示“按注册域查询”）
+    pub(crate) fn with_queried_name(mut self, name: &str) -> Self {
+        self.queried_name = Some(name.to_string());
+        self
     }
 
     /// 依据到期时间补齐剩余天数（供 WHOIS 等后置解析的数据源复用）。
@@ -99,6 +108,7 @@ pub fn parse_rdap(body: &str, now_ms: i64) -> DomainInfo {
         registrar: None,
         nameservers: Vec::new(),
         dns_provider: None,
+        queried_name: None,
     };
     if let Some(statuses) = json.get("status").and_then(Value::as_array) {
         info.statuses = statuses
@@ -168,6 +178,9 @@ pub fn parse_rdap(body: &str, now_ms: i64) -> DomainInfo {
 }
 
 /// 对域名执行一次查询：RDAP 多端点链（HTTPS）→ WHOIS 兜底（TCP 43）。
+/// 子域名（如 www.dzb8.com）的注册数据只存在于注册域（dzb8.com）：
+/// 若全部数据源对该名称返回「不存在」类失败，自动去掉最左侧标签逐级回退
+/// 到注册域重试（最多回退 3 级），并在结果中标注实际查询的注册域。
 /// 任一数据源成功即返回；全部失败时聚合各端点原因。
 /// `rdap_base` 可用环境变量 `LANWATCH_RDAP_BASE` 覆盖（仅测试注入，单端点模式）。
 pub async fn query_domain(host: &str, rdap_base: &str, now_ms: i64) -> DomainInfo {
@@ -185,42 +198,64 @@ pub async fn query_domain(host: &str, rdap_base: &str, now_ms: i64) -> DomainInf
         } else {
             None
         };
-    let urls = candidate_urls(&host, override_base.as_deref());
+    let mut name = host.clone();
     let mut failures: Vec<String> = Vec::new();
-    for url in &urls {
-        let fetch_url = url.clone();
-        let result = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio::task::spawn_blocking(move || query_blocking(&fetch_url)),
-        )
-        .await;
-        let outcome: Result<DomainInfo, String> = match result {
-            Ok(Ok(Ok(body))) => {
-                let info = parse_rdap(&body, now_ms);
-                if info.ok {
-                    return info;
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let urls = candidate_urls(&name, override_base.as_deref());
+        for url in &urls {
+            let fetch_url = url.clone();
+            let result = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::task::spawn_blocking(move || query_blocking(&fetch_url)),
+            )
+            .await;
+            let outcome: Result<DomainInfo, String> = match result {
+                Ok(Ok(Ok(body))) => {
+                    let mut info = parse_rdap(&body, now_ms);
+                    if info.ok {
+                        info.queried_name = Some(name.clone());
+                        return info;
+                    }
+                    Err(format!("{}: {}", url, info.error.unwrap_or_default()))
                 }
-                Err(format!("{}: {}", url, info.error.unwrap_or_default()))
+                Ok(Ok(Err(err))) => Err(format!("{url}: {err}")),
+                Ok(Err(err)) => Err(format!("{url}: 任务异常 {err}")),
+                Err(_) => Err(format!("{url}: 超时 >15s")),
+            };
+            if let Err(reason) = outcome {
+                failures.push(reason);
             }
-            Ok(Ok(Err(err))) => Err(format!("{url}: {err}")),
-            Ok(Err(err)) => Err(format!("{url}: 任务异常 {err}")),
-            Err(_) => Err(format!("{url}: 超时 >15s")),
-        };
-        if let Err(reason) = outcome {
-            failures.push(reason);
+        }
+        // RDAP 全部失败 → WHOIS（TCP 43）兜底
+        let whois_info =
+            crate::whois::query_domain(&name, whois_endpoint().as_deref(), now_ms).await;
+        if whois_info.ok {
+            return whois_info.with_queried_name(&name);
+        }
+        failures.push(format!(
+            "WHOIS({name}): {}",
+            whois_info.error.unwrap_or_default()
+        ));
+        // 子域名逐级回退到注册域：www.dzb8.com → dzb8.com（最多回退 3 级）
+        if attempts >= 4 {
+            break;
+        }
+        match name.split_once('.') {
+            Some((_, rest)) if is_registrable_domain(rest) && rest != name => {
+                failures.push(format!("{name}: 非注册域，改用注册域 {rest} 重试"));
+                name = rest.to_string();
+            }
+            _ => break,
         }
     }
-    // RDAP 全部失败 → WHOIS（TCP 43）兜底
-    let whois_info = crate::whois::query_domain(&host, whois_endpoint().as_deref(), now_ms).await;
-    if whois_info.ok {
-        return whois_info;
-    }
-    failures.push(format!("WHOIS: {}", whois_info.error.unwrap_or_default()));
     DomainInfo::failed(format!(
-        "全部数据源失败（共 {} 个）: {}",
+        "全部数据源失败（共 {} 个尝试）: {}",
         failures.len(),
         failures.join("；")
     ))
+    .with_queried_name(&name)
 }
 
 fn query_blocking(url: &str) -> anyhow::Result<String> {
@@ -245,22 +280,18 @@ pub fn whois_endpoint() -> Option<String> {
     std::env::var("LANWATCH_WHOIS_ENDPOINT").ok()
 }
 
-/// 常见 TLD 的注册局 RDAP 直连地址（IANA 引导不可达时的兜底）。
+/// 常见 TLD 的注册局 RDAP 服务根地址（IANA 引导不可达时的兜底）；
+/// `/domain/` 查询段由 domain_query_url 统一补齐。
 fn builtin_rdap_base(tld: &str) -> Option<String> {
-    let base = match tld {
-        "com" | "net" => "https://rdap.verisign.com",
-        "org" => "https://rdap.publicinterestregistry.org/rdap",
-        "cn" => "https://rdap.cnnic.cn",
-        "info" | "io" | "dev" | "app" | "fm" | "ai" | "cc" | "tv" => {
-            "https://rdap.identitydigital.services/rdap"
-        }
-        "xyz" => "https://xyz.xyz/api/rdap",
-        _ => return None,
-    };
     Some(match tld {
-        "com" => format!("{base}/com/v1/domain/"),
-        "net" => format!("{base}/net/v1/domain/"),
-        _ => format!("{base}/domain/"),
+        "com" | "net" => "https://rdap.verisign.com/com/v1".into(),
+        "org" => "https://rdap.publicinterestregistry.org/rdap".into(),
+        "cn" => "https://rdap.cnnic.cn".into(),
+        "info" | "io" | "dev" | "app" | "fm" | "ai" | "cc" | "tv" => {
+            "https://rdap.identitydigital.services/rdap".into()
+        }
+        "xyz" => "https://xyz.xyz/api/rdap".into(),
+        _ => return None,
     })
 }
 
@@ -319,22 +350,33 @@ fn iana_bootstrap() -> Option<std::collections::HashMap<String, String>> {
     }
 }
 
+/// 构造 RFC 9082 域名查询 URL：`<服务根>domain/<名称>`。
+/// 引导/注册局给出的是服务根地址，必须补 `/domain/` 段（否则 400）。
+fn domain_query_url(base: &str, host: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/domain") {
+        format!("{base}/{host}")
+    } else {
+        format!("{base}/domain/{host}")
+    }
+}
+
 /// 单个域名的 RDAP 候选端点列表（按优先级）：
 /// 环境变量覆写 → IANA 引导的注册局直连 → 内置常见 TLD 直连 → rdap.org 引导。
 fn candidate_urls(host: &str, override_base: Option<&str>) -> Vec<String> {
     if let Some(base) = override_base {
-        return vec![format!("{}/{host}", base.trim_end_matches('/'))];
+        return vec![domain_query_url(base, host)];
     }
     let host = host.trim_end_matches('.').to_lowercase();
     let tld = host.rsplit('.').next().unwrap_or("").to_string();
     let mut urls = Vec::new();
     if let Some(base) = iana_bootstrap().and_then(|map| map.get(&tld).cloned()) {
-        urls.push(format!("{}/{host}", base.trim_end_matches('/')));
+        urls.push(domain_query_url(&base, &host));
     }
     if let Some(base) = builtin_rdap_base(&tld) {
-        urls.push(format!("{}/{host}", base.trim_end_matches('/')));
+        urls.push(domain_query_url(&base, &host));
     }
-    urls.push(format!("{RDAP_BASE_DEFAULT}{host}"));
+    urls.push(domain_query_url(RDAP_BASE_DEFAULT, &host));
     // 去重（IANA 与内置直连可能给出相同注册局地址），保持首次出现顺序
     let mut seen = std::collections::HashSet::new();
     urls.retain(|url| seen.insert(url.clone()));
@@ -448,6 +490,27 @@ mod tests {
         assert!(!parse_rdap(body, now()).ok);
         let body = r#"{"events":[{"eventAction":"expiration","eventDate":"not-a-date"}]}"#;
         assert!(!parse_rdap(body, now()).ok);
+    }
+
+    #[test]
+    fn domain_query_url_adds_domain_segment() {
+        // RFC 9082：域名查询 = <服务根>domain/<名称>；引导/注册局根地址必须补段
+        assert_eq!(
+            domain_query_url("https://rdap.verisign.com/com/v1", "dzb8.com"),
+            "https://rdap.verisign.com/com/v1/domain/dzb8.com"
+        );
+        assert_eq!(
+            domain_query_url("https://rdap.verisign.com/com/v1/", "dzb8.com"),
+            "https://rdap.verisign.com/com/v1/domain/dzb8.com"
+        );
+        assert_eq!(
+            domain_query_url("https://rdap.org/domain/", "example.com"),
+            "https://rdap.org/domain/example.com"
+        );
+        assert_eq!(
+            domain_query_url("https://rdap.org", "example.com"),
+            "https://rdap.org/domain/example.com"
+        );
     }
 
     #[test]

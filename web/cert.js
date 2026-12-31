@@ -105,9 +105,11 @@
         || (dom && ['critical', 'expired'].includes(dom.severity));
       const domainRows = dom && dom.source !== 'not_applicable' ? [
         `<div class="kv"><span>域名注册到期</span><b>${badge(dom.severity, '域名 · ')} ${esc(daysText(dom.days_left))}（${esc(fmtTime(dom.expiration))}）</b></div>`,
+        dom.queried_name && dom.queried_name !== item.host
+          ? `<div class="kv"><span>按注册域查询</span><b>${esc(dom.queried_name)}（子域无独立注册数据）</b></div>` : '',
         dom.registrar ? `<div class="kv"><span>注册商</span><b>${esc(dom.registrar)}</b></div>` : '',
-        dom.dns_provider || dom.nameservers.length
-          ? `<div class="kv"><span>DNS 服务商</span><b>${esc(dom.dns_provider || '--')}</b><span class="ns">${esc(dom.nameservers.slice(0, 4).join(', '))}${dom.nameservers.length > 4 ? ` 等 ${dom.nameservers.length} 台` : ''}</span></div>`
+        dom.nameservers.length
+          ? `<div class="kv"><span>DNS 服务商</span><b>${esc(dom.dns_provider || '自宿主 NS（无第三方服务商）')}</b><span class="ns">${esc(dom.nameservers.slice(0, 4).join(', '))}${dom.nameservers.length > 4 ? ` 等 ${dom.nameservers.length} 台` : ''}</span></div>`
           : '',
         dom.last_error ? `<div class="kv warn-text"><span>⚠ 最近失败（连续 ${dom.error_count} 次，成功数据保持不变）</span><b>${esc(dom.last_error)}</b></div>` : '',
         `<div class="kv"><span>域名数据检查时间</span><b>${esc(fmtTime(dom.checked_at))}</b></div>`,
